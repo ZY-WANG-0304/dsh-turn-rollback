@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Turn Rollback",
+    "description": "Captures per-turn Git working-tree and index snapshots and adds a guarded one-click rollback action to the assistant message bar."
+  }
+}

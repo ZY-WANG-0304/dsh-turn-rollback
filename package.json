@@ -1,9 +1,10 @@
 {
   "name": "dsh-turn-rollback",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
   "type": "module",
   "description": "Per-turn Git working-tree and index checkpointing with safe guarded rollback in DeepSeek Harness (DSH)",
   "license": "MIT",
+  "author": "ZY-WANG-0304 <ziyang01.wang@xg.auto>",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ZY-WANG-0304/dsh-turn-rollback.git"
@@ -26,11 +27,13 @@
     "./checkpoint": "./src/checkpoint.mjs",
     "./client": "./src/client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "files": [
     "src",
     "cordis.patch.yml",
+    "locale/*.json",
     "README.md",
     "LICENSE"
   ],
@@ -47,6 +50,9 @@
         "@deepseek-ai/dsh-client-ui-conversation"
       ]
     }
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "test": "node --test tests/checkpoint.test.mjs"
