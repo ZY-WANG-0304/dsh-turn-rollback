@@ -1,46 +1,126 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
   captureSnapshot,
   isGitWorktree,
+  isSnapshotableDirectory,
   restoreSnapshot,
   sameSnapshot,
 } from '../src/checkpoint.mjs';
 
-test('git turn checkpoint captures tracked + untracked edits and safely rolls back or guards drift', async () => {
-  const repoDir = mkdtempSync(join(tmpdir(), 'dsh-turn-rollback-test-'));
+test('shadow git checkpoint works on non-git directories, preserves ignored files, and guards external drift', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-turn-rollback-nongit-'));
+  const workDir = join(root, 'workspace');
+  const storageDir = join(root, 'shadow-store');
   try {
-    assert.equal(await isGitWorktree(repoDir), false);
-    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir });
-    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
-    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
-    writeFileSync(join(repoDir, 'hello.txt'), 'v1\n');
-    execFileSync('git', ['add', 'hello.txt'], { cwd: repoDir });
-    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir });
-    assert.equal(await isGitWorktree(repoDir), true);
+    mkdirSync(workDir, { recursive: true });
+    assert.equal(await isGitWorktree(workDir), false);
+    assert.equal(await isSnapshotableDirectory(workDir), true);
 
-    const before = await captureSnapshot(repoDir);
-    writeFileSync(join(repoDir, 'hello.txt'), 'v2\n');
-    writeFileSync(join(repoDir, 'created.txt'), 'new file\n');
-    const after = await captureSnapshot(repoDir);
+    writeFileSync(join(workDir, '.gitignore'), '.env\ndist/\n');
+    writeFileSync(join(workDir, 'hello.txt'), 'v1\n');
+    writeFileSync(join(workDir, '.env'), 'SECRET=keep-me\n');
+    mkdirSync(join(workDir, 'node_modules', 'pkg'), { recursive: true });
+    writeFileSync(join(workDir, 'node_modules', 'pkg', 'index.js'), 'module.exports = 1;\n');
+    mkdirSync(join(workDir, 'dist'), { recursive: true });
+    writeFileSync(join(workDir, 'dist', 'bundle.js'), 'console.log(1);\n');
+
+    const before = await captureSnapshot(workDir, { storageDir });
+    assert.equal(before.engine, 'shadow-git');
+    assert.equal(before.isGit, false);
+    assert.equal(existsSync(join(workDir, '.git')), false);
+
+    writeFileSync(join(workDir, 'hello.txt'), 'v2\n');
+    writeFileSync(join(workDir, 'created.txt'), 'new file\n');
+    const after = await captureSnapshot(workDir, { storageDir });
     assert.equal(sameSnapshot(before, after), false);
 
-    writeFileSync(join(repoDir, 'hello.txt'), 'v3-manual\n');
+    // Out-of-band manual edit must trigger drift guard
+    writeFileSync(join(workDir, 'hello.txt'), 'v3-manual\n');
     await assert.rejects(
-      () => restoreSnapshot(repoDir, after, before),
+      () => restoreSnapshot(workDir, after, before, { storageDir }),
       /changed externally/i,
     );
 
-    writeFileSync(join(repoDir, 'hello.txt'), 'v2\n');
-    await restoreSnapshot(repoDir, after, before);
-    assert.equal(readFileSync(join(repoDir, 'hello.txt'), 'utf8'), 'v1\n');
-    const restored = await captureSnapshot(repoDir);
+    // Revert manual drift and execute rollback
+    writeFileSync(join(workDir, 'hello.txt'), 'v2\n');
+    await restoreSnapshot(workDir, after, before, { storageDir });
+    assert.equal(readFileSync(join(workDir, 'hello.txt'), 'utf8'), 'v1\n');
+    assert.equal(existsSync(join(workDir, 'created.txt')), false);
+    // Ignored files and node_modules must remain untouched!
+    assert.equal(readFileSync(join(workDir, '.env'), 'utf8'), 'SECRET=keep-me\n');
+    assert.equal(readFileSync(join(workDir, 'node_modules', 'pkg', 'index.js'), 'utf8'), 'module.exports = 1;\n');
+    assert.equal(readFileSync(join(workDir, 'dist', 'bundle.js'), 'utf8'), 'console.log(1);\n');
+    const restored = await captureSnapshot(workDir, { storageDir });
     assert.equal(sameSnapshot(restored, before), true);
   } finally {
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('shadow git checkpoint handles git repos with dirty nested submodules without polluting .git refs', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-turn-rollback-submod-'));
+  const subRepo = join(root, 'sub-origin');
+  const superRepo = join(root, 'super');
+  const storageDir = join(root, 'shadow-store');
+  try {
+    mkdirSync(subRepo, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: subRepo });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: subRepo });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: subRepo });
+    writeFileSync(join(subRepo, 'lib.txt'), 'sub-v1\n');
+    execFileSync('git', ['add', 'lib.txt'], { cwd: subRepo });
+    execFileSync('git', ['commit', '-m', 'sub init'], { cwd: subRepo });
+
+    mkdirSync(superRepo, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: superRepo });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: superRepo });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: superRepo });
+    writeFileSync(join(superRepo, 'root.txt'), 'root-v1\n');
+    execFileSync('git', ['add', 'root.txt'], { cwd: superRepo });
+    execFileSync('git', ['commit', '-m', 'super init'], { cwd: superRepo });
+    execFileSync('git', ['-c', 'protocol.file.allow=always', 'submodule', 'add', subRepo, 'sub'], {
+      cwd: superRepo,
+    });
+    execFileSync('git', ['commit', '-m', 'add submodule'], { cwd: superRepo });
+
+    // Make the submodule dirty before the turn starts
+    writeFileSync(join(superRepo, 'sub', 'dirty.txt'), 'uncommitted inside submodule\n');
+
+    const before = await captureSnapshot(superRepo, {
+      storageDir,
+      ref: 'refs/dsh-turn-rollback/submod-test/turn-1-before',
+    });
+    writeFileSync(join(superRepo, 'root.txt'), 'root-v2\n');
+    const after = await captureSnapshot(superRepo, {
+      storageDir,
+      ref: 'refs/dsh-turn-rollback/submod-test/turn-1-after',
+    });
+    assert.equal(sameSnapshot(before, after), false);
+
+    // Target repo .git must NOT be polluted with refs/dsh-turn-rollback
+    const pollutedRefs = execFileSync('git', ['for-each-ref', 'refs/dsh-turn-rollback'], {
+      cwd: superRepo,
+      encoding: 'utf8',
+    });
+    assert.equal(pollutedRefs.trim(), '');
+
+    // Shadow repo MUST contain the pinned refs
+    const shadowRefs = execFileSync('git', [`--git-dir=${before.shadowDir}`, 'for-each-ref', 'refs/dsh-turn-rollback'], {
+      encoding: 'utf8',
+    });
+    assert.match(shadowRefs, /turn-1-before/);
+    assert.match(shadowRefs, /turn-1-after/);
+
+    // Rollback succeeds despite dirty submodule and restores root.txt
+    await restoreSnapshot(superRepo, after, before, { storageDir });
+    assert.equal(readFileSync(join(superRepo, 'root.txt'), 'utf8'), 'root-v1\n');
+    assert.equal(readFileSync(join(superRepo, 'sub', 'dirty.txt'), 'utf8'), 'uncommitted inside submodule\n');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

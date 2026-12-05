@@ -1,24 +1,80 @@
 /**
- * Per-turn Git tree + index snapshot and guarded rollback engine.
- * Captures both tracked and untracked files in an isolated temporary Git index
- * without mutating the user's real index or HEAD.
+ * Per-turn Shadow Git workspace snapshot and guarded rollback engine.
+ *
+ * Uses a dedicated hidden bare Shadow Git repository stored outside the user's
+ * workspace (`<storageDir>/shadow-repos/<sha256(realpath(cwd))>`) so:
+ *   - Non-Git directories are supported seamlessly.
+ *   - Git repositories (including monorepos/superprojects with dirty submodules)
+ *     never have their `.git` directory or `refs/` mutated.
+ *   - Ignored files (from `.gitignore` and default heavy/VCS exclusions like
+ *     `.git/`, `node_modules/`, `.DS_Store`) are never captured or deleted on rollback.
+ *   - Rollback applies a surgical binary patch computed from the Shadow Git tree
+ *     diff (`latest.tree -> target.tree`), guarded against out-of-band external edits.
  */
 
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-function runGit(cwd, args, indexFile) {
+const SHADOW_EXCLUDE_CONTENT = [
+  '# Managed by dsh-turn-rollback Shadow Git',
+  '.git/',
+  '**/.git/',
+  '**/.git',
+  'node_modules/',
+  '**/node_modules/',
+  '.DS_Store',
+  '**/.DS_Store',
+  '',
+].join('\n');
+
+function resolveDefaultStorageDir() {
+  const envHome = process.env.DSH_HOME;
+  const dshHome =
+    typeof envHome === 'string' && envHome.trim().length > 0
+      ? resolve(envHome.trim())
+      : join(homedir(), '.dsh');
+  return join(dshHome, 'turn-rollback');
+}
+
+async function canonicalCwd(cwd) {
+  const resolved = resolve(cwd);
+  try {
+    return await realpath(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function normalizeOptions(refOrOptions) {
+  if (typeof refOrOptions === 'string') {
+    return { ref: refOrOptions };
+  }
+  return refOrOptions && typeof refOrOptions === 'object' ? refOrOptions : {};
+}
+
+function runGit(cwd, args, extraEnv) {
   return execFileAsync('git', args, {
     cwd,
     timeout: 60000,
     maxBuffer: 32 * 1024 * 1024,
-    env: indexFile ? { ...process.env, GIT_INDEX_FILE: indexFile } : process.env,
+    env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
   });
+}
+
+function runShadowGit(shadowDir, workTree, args, indexFile) {
+  const env = indexFile ? { GIT_INDEX_FILE: indexFile } : undefined;
+  return runGit(
+    workTree,
+    [`--git-dir=${shadowDir}`, `--work-tree=${workTree}`, ...args],
+    env,
+  );
 }
 
 /**
@@ -35,39 +91,84 @@ export async function isGitWorktree(cwd) {
 }
 
 /**
- * Capture a snapshot of the full working tree + staging index + HEAD + branch.
+ * Check whether `cwd` is an existing directory eligible for Shadow Git snapshots.
  * @param {string} cwd
- * @param {string} [ref]
  */
-export async function captureSnapshot(cwd, ref) {
+export async function isSnapshotableDirectory(cwd) {
+  if (!cwd || typeof cwd !== 'string') return false;
+  try {
+    const info = await stat(cwd);
+    return info.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve and lazily initialize the hidden bare Shadow Git directory for `cwd`.
+ * @param {string} cwd
+ * @param {string} [storageDir]
+ */
+export async function ensureShadowRepo(cwd, storageDir) {
+  const canonical = await canonicalCwd(cwd);
+  const hash = createHash('sha256').update(canonical).digest('hex').slice(0, 32);
+  const baseDir = resolve(storageDir || resolveDefaultStorageDir());
+  const shadowDir = join(baseDir, 'shadow-repos', hash);
+  await mkdir(shadowDir, { recursive: true });
+  if (!existsSync(join(shadowDir, 'HEAD'))) {
+    await execFileAsync('git', ['init', '--bare', shadowDir], {
+      timeout: 30000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    await runGit(canonical, [`--git-dir=${shadowDir}`, 'config', 'core.autocrlf', 'false']).catch(() => {});
+    await runGit(canonical, [`--git-dir=${shadowDir}`, 'config', 'core.quotepath', 'false']).catch(() => {});
+    await runGit(canonical, [`--git-dir=${shadowDir}`, 'config', 'gc.auto', '0']).catch(() => {});
+  }
+  const infoDir = join(shadowDir, 'info');
+  await mkdir(infoDir, { recursive: true });
+  await writeFile(join(infoDir, 'exclude'), SHADOW_EXCLUDE_CONTENT, 'utf8');
+  return { shadowDir, workTree: canonical };
+}
+
+async function readRealGitMetadata(workTree) {
+  if (!(await isGitWorktree(workTree))) {
+    return { isGit: false, head: '', branch: '' };
+  }
+  const branch = (
+    await runGit(workTree, ['symbolic-ref', '-q', 'HEAD']).catch(() => ({ stdout: '' }))
+  ).stdout.trim();
+  const head = (
+    await runGit(workTree, ['rev-parse', '--verify', 'HEAD']).catch(() => ({ stdout: '' }))
+  ).stdout.trim();
+  return { isGit: true, head, branch };
+}
+
+/**
+ * Capture a Shadow Git snapshot of the workspace working tree without mutating
+ * the workspace's own `.git` directory or staging index.
+ * @param {string} cwd
+ * @param {string | { ref?: string; storageDir?: string }} [refOrOptions]
+ */
+export async function captureSnapshot(cwd, refOrOptions) {
+  const options = normalizeOptions(refOrOptions);
+  const { shadowDir, workTree } = await ensureShadowRepo(cwd, options.storageDir);
   const tempDir = await mkdtemp(join(tmpdir(), 'dsh-turn-index-'));
   const tempIndex = join(tempDir, 'index');
   try {
-    const index = (await runGit(cwd, ['write-tree'])).stdout.trim();
-    const branch = (
-      await runGit(cwd, ['symbolic-ref', '-q', 'HEAD']).catch(() => ({ stdout: '' }))
-    ).stdout.trim();
-    const head = (
-      await runGit(cwd, ['rev-parse', '--verify', 'HEAD']).catch(() => ({ stdout: '' }))
-    ).stdout.trim();
-    await runGit(cwd, ['read-tree', index], tempIndex);
-    await runGit(cwd, ['add', '-A', '--', '.'], tempIndex);
-    const tree = (await runGit(cwd, ['write-tree'], tempIndex)).stdout.trim();
-    if (ref) {
-      await runGit(cwd, ['update-ref', ref, tree]);
-      await runGit(cwd, ['update-ref', `${ref}-index`, index]);
+    await runShadowGit(shadowDir, workTree, ['add', '-A', '--', '.'], tempIndex);
+    const tree = (await runShadowGit(shadowDir, workTree, ['write-tree'], tempIndex)).stdout.trim();
+    if (options.ref) {
+      await runShadowGit(shadowDir, workTree, ['update-ref', options.ref, tree]);
     }
-    const status = await runGit(cwd, [
-      'status',
-      '--porcelain=v2',
-      '-z',
-      '--untracked-files=normal',
-      '--ignore-submodules=none',
-    ]);
-    const dirtySubmodule = status.stdout
-      .split('\0')
-      .some((entry) => /^[12] .. S.(?:M.|.U) /.test(entry));
-    return { tree, index, head, branch, dirtySubmodule };
+    const gitMeta = await readRealGitMetadata(workTree);
+    return {
+      engine: 'shadow-git',
+      tree,
+      shadowDir,
+      head: gitMeta.head,
+      branch: gitMeta.branch,
+      isGit: gitMeta.isGit,
+    };
   } finally {
     await rm(tempDir, { recursive: true, force: true });
   }
@@ -75,60 +176,74 @@ export async function captureSnapshot(cwd, ref) {
 
 export function sameSnapshot(first, second) {
   return (
-    Boolean(first?.dirtySubmodule) === Boolean(second?.dirtySubmodule) &&
     first?.tree === second?.tree &&
-    first?.index === second?.index &&
-    first?.branch === second?.branch &&
-    first?.head === second?.head
+    (first?.branch ?? '') === (second?.branch ?? '') &&
+    (first?.head ?? '') === (second?.head ?? '')
   );
 }
 
 /**
- * Safely restore a workspace from `latest` back to `target`, refusing if out-of-band
- * edits, branch/HEAD switches, or submodule pointer changes occurred.
+ * Safely restore a workspace from `latest` back to `target` using a surgical
+ * Shadow Git binary patch, refusing if out-of-band edits or branch/HEAD switches
+ * occurred. Never deletes ignored files such as `node_modules` or `.env`.
  * @param {string} cwd
  * @param {any} latest
  * @param {any} target
+ * @param {{ storageDir?: string }} [options]
  */
-export async function restoreSnapshot(cwd, latest, target) {
-  const current = await captureSnapshot(cwd);
-  if (
-    latest.branch !== target.branch ||
-    latest.head !== target.head ||
-    !sameSnapshot(current, latest)
-  ) {
-    throw new Error('Workspace, staging index, or Git branch changed externally; rollback aborted.');
-  }
-  if (latest.dirtySubmodule || target.dirtySubmodule) {
-    throw new Error('Dirty submodule detected; rollback aborted.');
-  }
-  for (const field of ['tree', 'index']) {
-    if (latest[field] === target[field]) continue;
-    const diff = await runGit(cwd, [
-      'diff-tree',
-      '-r',
-      '--raw',
-      '-z',
-      '--ignore-submodules=none',
-      latest[field],
-      target[field],
-    ]);
-    if (diff.stdout.split('\0').some((record) => /^:(?:160000 |[0-7]{6} 160000 )/.test(record))) {
-      throw new Error('Turn modified a Git submodule pointer; rollback aborted.');
+export async function restoreSnapshot(cwd, latest, target, options = {}) {
+  const workTree = await canonicalCwd(cwd);
+  const shadowDir =
+    latest?.shadowDir ||
+    target?.shadowDir ||
+    (await ensureShadowRepo(workTree, options.storageDir)).shadowDir;
+
+  const current = await captureSnapshot(workTree, {
+    storageDir: options.storageDir,
+  });
+
+  // If an explicit storageDir was not passed but snapshots recorded a custom shadowDir,
+  // ensure current snapshot is read against the same shadow repo when comparing trees.
+  let currentCompared = current;
+  if (current.shadowDir !== shadowDir) {
+    const tempDir = await mkdtemp(join(tmpdir(), 'dsh-turn-index-'));
+    const tempIndex = join(tempDir, 'index');
+    try {
+      await runShadowGit(shadowDir, workTree, ['add', '-A', '--', '.'], tempIndex);
+      const tree = (await runShadowGit(shadowDir, workTree, ['write-tree'], tempIndex)).stdout.trim();
+      currentCompared = { ...current, tree, shadowDir };
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
     }
   }
-  if (latest.tree === target.tree) {
-    if (latest.index !== target.index) {
-      await runGit(cwd, ['read-tree', target.index]);
-    }
-    return;
+
+  if ((latest.branch ?? '') !== (target.branch ?? '') || (latest.head ?? '') !== (target.head ?? '')) {
+    throw new Error('Git branch or HEAD changed between turns; rollback aborted.');
   }
+  if (!sameSnapshot(currentCompared, latest)) {
+    throw new Error('Workspace or Git HEAD changed externally since the last turn; rollback aborted.');
+  }
+  if (latest.tree === target.tree) return;
+
+  const diffTree = await runShadowGit(shadowDir, workTree, [
+    'diff-tree',
+    '-r',
+    '--raw',
+    '-z',
+    latest.tree,
+    target.tree,
+  ]);
+  if (diffTree.stdout.split('\0').some((record) => /^:(?:160000 |[0-7]{6} 160000 )/.test(record))) {
+    throw new Error('Turn modified a Git submodule pointer; rollback aborted.');
+  }
+
   const tempDir = await mkdtemp(join(tmpdir(), 'dsh-turn-rollback-'));
   try {
     const patchFile = join(tempDir, 'changes.patch');
     const { stdout } = await execFileAsync(
       'git',
       [
+        `--git-dir=${shadowDir}`,
         'diff',
         '--binary',
         '--no-renames',
@@ -140,19 +255,11 @@ export async function restoreSnapshot(cwd, latest, target) {
         target.tree,
         '--',
       ],
-      { cwd, encoding: 'buffer', maxBuffer: 32 * 1024 * 1024 },
+      { cwd: workTree, encoding: 'buffer', maxBuffer: 32 * 1024 * 1024 },
     );
+    if (stdout.length === 0) return;
     await writeFile(patchFile, stdout);
-    const applyArgs = ['apply', '--binary', '--whitespace=nowarn'];
-    await runGit(cwd, [...applyArgs, patchFile]);
-    try {
-      if (latest.index !== target.index) {
-        await runGit(cwd, ['read-tree', target.index]);
-      }
-    } catch (error) {
-      await runGit(cwd, [...applyArgs, '--reverse', patchFile]);
-      throw error;
-    }
+    await runShadowGit(shadowDir, workTree, ['apply', '--binary', '--whitespace=nowarn', patchFile]);
   } finally {
     await rm(tempDir, { recursive: true, force: true });
   }

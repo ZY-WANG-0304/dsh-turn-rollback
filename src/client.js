@@ -1,8 +1,11 @@
 /**
  * Browser half of `dsh-turn-rollback`.
- * Registers an icon-action Rollback button in `conversation.chat.assistant-actions`,
- * matching DSH's native 28x28 assistant action bar (copy / branch / feedback)
- * with hover reveal, tooltip, and click-to-confirm guard.
+ * Registers an icon-action Rewind button + native DSH Menu popover in
+ * `conversation.chat.assistant-actions`, matching DSH's 28x28 assistant action
+ * bar (copy / branch / feedback) with 3 explicit rewind modes:
+ *   1. Rewind conversation & code (restore workspace to before turn N + fork session)
+ *   2. Rewind conversation only (keep code)
+ *   3. Restore code only (keep conversation)
  */
 window.__ModuleLoader__.load({
   id: 'dsh-turn-rollback',
@@ -11,10 +14,14 @@ window.__ModuleLoader__.load({
     const h = React.createElement;
 
     let Tooltip = null;
+    let Menu = null;
     try {
       const primitives = require('@deepseek-ai/dsh-client-ui-primitives');
       if (primitives && typeof primitives.Tooltip === 'function') {
         Tooltip = primitives.Tooltip;
+      }
+      if (primitives && typeof primitives.Menu === 'function') {
+        Menu = primitives.Menu;
       }
     } catch {}
 
@@ -25,20 +32,30 @@ window.__ModuleLoader__.load({
 
     const DICTIONARIES = {
       zh: {
-        'action.rollback': '回滚第 {turn} 轮代码变更',
-        'action.confirmTooltip': '再次点击确认回滚第 {turn} 轮代码变更',
-        'action.confirmButton': '确认回滚',
-        'action.rollingBack': '正在回滚第 {turn} 轮变更…',
-        'status.restored': '已回滚',
+        'action.rewind': '回滚到第 {turn} 轮之前',
+        'action.rewinding': '正在回滚第 {turn} 轮…',
+        'menu.header': '回到第 {turn} 轮之前',
+        'menu.rewindBoth': '回滚会话并还原代码',
+        'menu.rewindConversation': '仅回滚会话（保留代码变更）',
+        'menu.restoreCode': '仅还原代码（保留当前会话）',
+        'menu.confirmLabel': '再次点击确认：{action}',
+        'menu.noPriorConversation': '第 1 轮之前无前置对话，可仅还原代码',
+        'status.restored': '已还原代码',
         'error.failed': '回滚失败',
+        'error.forkUnavailable': '当前环境不支持会话回滚',
       },
       en: {
-        'action.rollback': 'Rollback changes from turn #{turn}',
-        'action.confirmTooltip': 'Click again to rollback turn #{turn}',
-        'action.confirmButton': 'Confirm',
-        'action.rollingBack': 'Rolling back turn #{turn}…',
-        'status.restored': 'Rolled back',
+        'action.rewind': 'Rewind to before turn #{turn}',
+        'action.rewinding': 'Rewinding turn #{turn}…',
+        'menu.header': 'Rewind to before turn #{turn}',
+        'menu.rewindBoth': 'Rewind conversation & code',
+        'menu.rewindConversation': 'Rewind conversation only (keep code)',
+        'menu.restoreCode': 'Restore code only (keep conversation)',
+        'menu.confirmLabel': 'Click again to confirm: {action}',
+        'menu.noPriorConversation': 'No prior conversation before turn #1; restore code only',
+        'status.restored': 'Code restored',
         'error.failed': 'Rollback failed',
+        'error.forkUnavailable': 'Conversation rewind is unavailable',
       },
     };
 
@@ -46,21 +63,25 @@ window.__ModuleLoader__.load({
       '.dsh-turn-rollback-action{width:calc(28px + var(--dsh-content-font-delta,0px));height:calc(28px + var(--dsh-content-font-delta,0px));border-radius:var(--dsw-radius-sm,6px);color:var(--dsw-alias-label-tertiary,inherit);cursor:pointer;background:0 0;border:none;justify-content:center;align-items:center;padding:6px;display:inline-flex;transition:background-color .12s,color .12s}',
       '.dsh-turn-rollback-action svg{width:calc(15px + var(--dsh-content-font-delta,0px));height:calc(15px + var(--dsh-content-font-delta,0px))}',
       '@media (hover:hover){.dsh-turn-rollback-action:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-secondary,inherit)}}',
+      '.dsh-turn-rollback-action[aria-expanded="true"]{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary,inherit)}',
       '.dsh-turn-rollback-action:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#4d6bfe));outline-offset:2px}',
       '.dsh-turn-rollback-action:disabled{cursor:default;opacity:.45}',
-      '.dsh-turn-rollback-action[data-confirming="true"]{width:auto;padding:0 8px;gap:4px;font-size:12px;line-height:1;color:var(--dsw-alias-state-danger,#d9534f);background:var(--dsw-alias-interactive-bg-hover,rgba(217,83,79,.1))}',
       '.dsh-turn-rollback-status{color:var(--dsw-alias-label-tertiary,inherit);padding-left:4px;font-size:12px;line-height:20px;display:inline-flex;align-items:center}',
-      '.dsh-turn-rollback-error{color:var(--dsw-alias-state-danger,#d9534f);padding-left:4px;font-size:12px;line-height:20px;display:inline-flex;align-items:center}',
+      '.dsh-turn-rollback-error{color:var(--dsw-alias-state-error-primary,var(--dsw-alias-state-danger,#d9534f));padding-left:4px;font-size:12px;line-height:20px;display:inline-flex;align-items:center}',
+      '.dsh-turn-rollback-menu-icon{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;flex:none}',
+      '.dsh-turn-rollback-menu-icon svg{width:15px;height:15px;display:block}',
     ].join('');
 
     function ensureStyles() {
       if (typeof document === 'undefined') return;
-      if (document.querySelector(`style[data-plugin-css=${JSON.stringify(STYLE_TAG_ID)}]`)) return;
-      const style = document.createElement('style');
-      style.dataset.plugin = 'dsh-turn-rollback';
-      style.dataset.pluginCss = STYLE_TAG_ID;
+      let style = document.querySelector(`style[data-plugin-css=${JSON.stringify(STYLE_TAG_ID)}]`);
+      if (!style) {
+        style = document.createElement('style');
+        style.dataset.plugin = 'dsh-turn-rollback';
+        style.dataset.pluginCss = STYLE_TAG_ID;
+        document.head.appendChild(style);
+      }
       style.textContent = CSS_TEXT;
-      document.head.appendChild(style);
     }
 
     function RollbackIcon() {
@@ -80,25 +101,65 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function CheckIcon() {
+    function RewindTriggerIcon() {
+      return h(
+        'svg',
+        {
+          viewBox: '0 0 16 16',
+          width: '15',
+          height: '15',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: '1.4',
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+        },
+        h('path', { d: 'M13.45 8.15A5.25 5.25 0 0 0 4.4 4.05', strokeWidth: '1.45' }),
+        h('path', { d: 'M2.35 6.1 3.1 2.75 5.7 5.15Z', fill: 'currentColor', strokeWidth: '0.9' }),
+        h('path', { d: 'M3.9 11.75h3.15l2.75 1.1', strokeWidth: '1.25' }),
+        h('circle', { cx: '10.95', cy: '13.15', r: '1.15', strokeWidth: '1.25' }),
+      );
+    }
+
+    function ChatRewindIcon() {
       return h(
         'svg',
         {
           viewBox: '0 0 16 16',
           fill: 'none',
           stroke: 'currentColor',
-          strokeWidth: '1.5',
+          strokeWidth: '1.4',
           strokeLinecap: 'round',
           strokeLinejoin: 'round',
           'aria-hidden': 'true',
         },
-        h('path', { d: 'M3.5 8.5 6.5 11.5 12.5 5' }),
+        h('path', { d: 'M2.75 4.25A1.5 1.5 0 0 1 4.25 2.75h7.5a1.5 1.5 0 0 1 1.5 1.5v5.25a1.5 1.5 0 0 1-1.5 1.5H6.5l-3 2.25V11h-.25a.5.5 0 0 1-.5-.5V4.25Z' }),
+      );
+    }
+
+    function CodeRestoreIcon() {
+      return h(
+        'svg',
+        {
+          viewBox: '0 0 16 16',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: '1.4',
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+        },
+        h('path', { d: 'M5.5 5 2.5 8l3 3' }),
+        h('path', { d: 'M10.5 5 13.5 8l-3 3' }),
       );
     }
 
     function RollbackAssistantAction(props) {
       const sessionId = props.sessionId;
       const messageId = props.messageId;
+      const forkAndOpen = props.forkAndOpen;
+      const canForkApi = Boolean(props.canForkApi);
       const translate =
         typeof props.t === 'function'
           ? props.t
@@ -110,9 +171,9 @@ window.__ModuleLoader__.load({
               );
             };
       const [checkpoint, setCheckpoint] = React.useState(null);
-      const [confirming, setConfirming] = React.useState(false);
+      const [open, setOpen] = React.useState(false);
+      const [confirmAction, setConfirmAction] = React.useState(null);
       const [state, setState] = React.useState({ loading: false, statusKey: '', error: '' });
-      const confirmTimerRef = React.useRef(null);
       const loadedOnceRef = React.useRef(false);
 
       React.useEffect(() => {
@@ -120,13 +181,12 @@ window.__ModuleLoader__.load({
       }, []);
 
       React.useEffect(() => {
-        return () => {
-          if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
-        };
-      }, []);
+        if (!open) setConfirmAction(null);
+      }, [open]);
 
       React.useEffect(() => {
         let cancelled = false;
+        loadedOnceRef.current = false;
         if (!sessionId || !messageId) return undefined;
         const delays = [0, 350, 1000];
         const timers = [];
@@ -163,39 +223,57 @@ window.__ModuleLoader__.load({
         };
       }, [sessionId, messageId]);
 
-      const canRollback = Boolean(checkpoint?.canRollback);
+      const canRollbackCode = Boolean(checkpoint?.canRollback);
+      const canRewindConversation =
+        Boolean(checkpoint?.canRewindConversation) &&
+        typeof checkpoint?.rewindAtSeq === 'number' &&
+        canForkApi;
       const turnNumber = checkpoint?.turn;
+      const hasAnyAction = canRollbackCode || canRewindConversation;
 
-      if (!canRollback && !state.statusKey && !state.error) return null;
+      if (!hasAnyAction && !state.statusKey && !state.error) return null;
 
-      const handleClick = async () => {
-        if (!sessionId || !turnNumber || state.loading || !canRollback) return;
-        if (!confirming) {
-          setConfirming(true);
-          setState((prev) => ({ ...prev, error: '' }));
-          if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
-          confirmTimerRef.current = setTimeout(() => {
-            setConfirming(false);
-          }, 4000);
+      const runRestoreCode = async () => {
+        const response = await window.fetch(RESTORE_PATH, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId, turn: turnNumber }),
+        });
+        const payload = await response.json();
+        if (!response.ok) throw new Error(payload?.error || translate('error.failed'));
+        setCheckpoint((prev) => (prev ? { ...prev, canRollback: false, restored: true } : prev));
+      };
+
+      const runForkConversation = async () => {
+        if (typeof forkAndOpen !== 'function' || typeof checkpoint?.rewindAtSeq !== 'number') {
+          throw new Error(translate('error.forkUnavailable'));
+        }
+        await forkAndOpen(checkpoint.rewindAtSeq);
+      };
+
+      const executeAction = async (actionId) => {
+        if (!sessionId || !turnNumber || state.loading) return;
+        // Require a lightweight second click for destructive disk writes.
+        if ((actionId === 'rewind-both' || actionId === 'restore-code') && confirmAction !== actionId) {
+          setConfirmAction(actionId);
           return;
         }
-        if (confirmTimerRef.current) {
-          clearTimeout(confirmTimerRef.current);
-          confirmTimerRef.current = null;
-        }
-        setConfirming(false);
+        setOpen(false);
+        setConfirmAction(null);
         setState({ loading: true, statusKey: '', error: '' });
         try {
-          const response = await window.fetch(RESTORE_PATH, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ sessionId, turn: turnNumber }),
-          });
-          const payload = await response.json();
-          if (!response.ok) throw new Error(payload?.error || translate('error.failed'));
-          setCheckpoint((prev) => (prev ? { ...prev, canRollback: false, restored: true } : prev));
-          setState({ loading: false, statusKey: 'status.restored', error: '' });
+          if (actionId === 'rewind-both') {
+            await runRestoreCode();
+            await runForkConversation();
+            setState({ loading: false, statusKey: '', error: '' });
+          } else if (actionId === 'rewind-conversation') {
+            await runForkConversation();
+            setState({ loading: false, statusKey: '', error: '' });
+          } else if (actionId === 'restore-code') {
+            await runRestoreCode();
+            setState({ loading: false, statusKey: 'status.restored', error: '' });
+          }
         } catch (error) {
           setState({
             loading: false,
@@ -206,40 +284,112 @@ window.__ModuleLoader__.load({
       };
 
       const label = state.loading
-        ? translate('action.rollingBack', { turn: turnNumber })
-        : confirming
-          ? translate('action.confirmTooltip', { turn: turnNumber })
-          : translate('action.rollback', { turn: turnNumber });
+        ? translate('action.rewinding', { turn: turnNumber })
+        : translate('action.rewind', { turn: turnNumber });
 
-      const buttonEl = canRollback
+      const menuItems = [];
+      if (turnNumber) {
+        menuItems.push({
+          type: 'label',
+          id: 'rewind-header',
+          text: translate('menu.header', { turn: turnNumber }),
+        });
+      }
+
+      if (canRollbackCode && canRewindConversation) {
+        const baseLabel = translate('menu.rewindBoth');
+        menuItems.push({
+          id: 'rewind-both',
+          label:
+            confirmAction === 'rewind-both'
+              ? translate('menu.confirmLabel', { action: baseLabel })
+              : baseLabel,
+          icon: h('span', { className: 'dsh-turn-rollback-menu-icon' }, h(RollbackIcon)),
+          danger: confirmAction === 'rewind-both',
+        });
+      }
+
+      if (canRewindConversation) {
+        menuItems.push({
+          id: 'rewind-conversation',
+          label: translate('menu.rewindConversation'),
+          icon: h('span', { className: 'dsh-turn-rollback-menu-icon' }, h(ChatRewindIcon)),
+        });
+      }
+
+      if (canRollbackCode) {
+        const baseLabel = translate('menu.restoreCode');
+        menuItems.push({
+          id: 'restore-code',
+          label:
+            confirmAction === 'restore-code'
+              ? translate('menu.confirmLabel', { action: baseLabel })
+              : baseLabel,
+          icon: h('span', { className: 'dsh-turn-rollback-menu-icon' }, h(CodeRestoreIcon)),
+          danger: confirmAction === 'restore-code',
+        });
+      }
+
+      if (!canRewindConversation && canRollbackCode && turnNumber === 1) {
+        menuItems.push({ type: 'separator', id: 'turn1-sep' });
+        menuItems.push({
+          type: 'label',
+          id: 'turn1-note',
+          text: translate('menu.noPriorConversation'),
+        });
+      }
+
+      const buttonEl = hasAnyAction
         ? h(
             'button',
             {
               type: 'button',
               className: 'dsh-turn-rollback-action',
               'aria-label': label,
+              'aria-haspopup': Menu ? 'menu' : undefined,
+              'aria-expanded': Menu ? open : undefined,
               'data-dsh-turn-rollback-turn': String(turnNumber),
-              'data-confirming': confirming ? 'true' : undefined,
               title: Tooltip ? undefined : label,
               disabled: state.loading,
-              onClick: handleClick,
+              onClick: () => {
+                if (state.loading) return;
+                if (Menu) {
+                  setOpen(!open);
+                } else if (canRollbackCode) {
+                  void executeAction('restore-code');
+                }
+              },
             },
-            confirming ? h(CheckIcon) : h(RollbackIcon),
-            confirming ? h('span', null, translate('action.confirmButton')) : null,
+            h(RewindTriggerIcon),
           )
         : null;
 
-      const wrappedButton =
-        buttonEl && Tooltip
+      const anchorEl =
+        buttonEl && Tooltip && !open
           ? h(Tooltip, { label, side: 'bottom' }, buttonEl)
           : buttonEl;
+
+      const actionControl =
+        anchorEl && Menu
+          ? h(Menu, {
+              open,
+              items: menuItems,
+              onSelect: (id) => {
+                void executeAction(id);
+              },
+              onClose: () => setOpen(false),
+              side: 'top',
+              portal: true,
+              anchor: anchorEl,
+            })
+          : anchorEl;
 
       const statusText = state.statusKey ? translate(state.statusKey) : '';
 
       return h(
         React.Fragment,
         null,
-        wrappedButton,
+        actionControl,
         statusText
           ? h('span', { className: 'dsh-turn-rollback-status', 'data-dsh-turn-rollback-status': 'restored' }, statusText)
           : null,
@@ -248,7 +398,12 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale'],
+      inject: {
+        slots: { required: true },
+        locale: { required: true },
+        sessions: { required: false },
+        uiWorkspace: { required: false },
+      },
       apply(ctx) {
         ctx.effect(
           () => ctx.locale.register(LOCALE_NS, DICTIONARIES),
@@ -261,9 +416,28 @@ window.__ModuleLoader__.load({
               id: 'dsh-turn-rollback',
               order: 20,
               locale: LOCALE_NS,
-              inject: (sessionId) => ({
-                sessionId,
-              }),
+              inject: (sessionId) => {
+                const sessions = ctx.get?.('sessions') ?? ctx.sessions;
+                const uiWorkspace = ctx.get?.('uiWorkspace') ?? ctx.uiWorkspace;
+                const canForkApi = typeof sessions?.fork === 'function';
+                return {
+                  sessionId,
+                  canForkApi,
+                  forkAndOpen: canForkApi
+                    ? async (atSeq) => {
+                        const childId = await sessions.fork({
+                          sessionId,
+                          atSeq,
+                          increaseTitle: true,
+                        });
+                        if (typeof uiWorkspace?.openSession === 'function') {
+                          uiWorkspace.openSession(childId);
+                        }
+                        return childId;
+                      }
+                    : undefined,
+                };
+              },
             },
             RollbackAssistantAction,
           ),

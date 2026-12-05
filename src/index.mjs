@@ -2,8 +2,12 @@
  * Cordis service plugin `dsh-turn-rollback`:
  * - Listens to DSH `turn/start` and `turn/end` events across all sessions (both
  *   native LLM turns and external CLI turns).
- * - Records Git tree/index checkpoints into the durable Session log via
- *   `appendPluginRecord(session, 'plugin:dsh-turn-rollback/checkpoint', ...)`.
+ * - Records Shadow Git workspace checkpoints into the durable Session log via
+ *   `appendPluginRecord(session, 'plugin:dsh-turn-rollback/checkpoint', ...)`
+ *   without mutating the workspace's own `.git` directory or requiring a Git repo.
+ * - Computes per-turn conversation rewind boundaries (`rewindAtSeq`,
+ *   `canRewindConversation`) so the browser half (`./client`) can offer a
+ *   3-mode Rewind menu right from `conversation.chat.assistant-actions`.
  * - Exposes authenticated HTTP routes under `ctx.connection.fetch` (when mounted)
  *   so the browser half (`./client`) can query checkpoint availability and trigger
  *   guarded turn rollbacks right from `conversation.chat.assistant-actions`.
@@ -12,9 +16,23 @@
 import { Service } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session';
-import { captureSnapshot, isGitWorktree, restoreSnapshot, sameSnapshot } from './checkpoint.mjs';
+import {
+  captureSnapshot,
+  ensureShadowRepo,
+  isGitWorktree,
+  isSnapshotableDirectory,
+  restoreSnapshot,
+  sameSnapshot,
+} from './checkpoint.mjs';
 
-export { captureSnapshot, isGitWorktree, restoreSnapshot, sameSnapshot } from './checkpoint.mjs';
+export {
+  captureSnapshot,
+  ensureShadowRepo,
+  isGitWorktree,
+  isSnapshotableDirectory,
+  restoreSnapshot,
+  sameSnapshot,
+} from './checkpoint.mjs';
 
 export const CHECKPOINT_RECORD_TYPE = 'plugin:dsh-turn-rollback/checkpoint';
 export const CHECKPOINTS_LIST_PATH = '/api/dsh-turn-rollback/checkpoints';
@@ -31,20 +49,58 @@ function hasNonEmptyTextBlock(message) {
 }
 
 /**
- * Extract recorded turn checkpoints from a DSH Session's durable log.
- * Also maps each turn to its closing assistant `messageId` (matching DSH chat's
- * `TurnTailNodeView` `closing.finalNode.messageId`) so `conversation.chat.assistant-actions`
- * can match checkpoints directly by `messageId`.
+ * Extract per-turn rewind metadata and recorded Shadow Git checkpoints from a
+ * DSH Session's durable log.
+ *
+ * Every completed turn with a closing assistant `messageId` is included even if
+ * it made no workspace file changes (`changed: false`), so the UI can still
+ * expose "Rewind conversation only" when a prior turn boundary exists.
+ *
+ * Semantics of `rewindAtSeq`:
+ *   - Rolling back turn `N` restores workspace files to turn `N`'s `before`
+ *     snapshot (i.e. the state right before turn `N` started / after turn `N-1`).
+ *   - Matching that boundary, `rewindAtSeq` is the `seq` of the previous
+ *     completed turn's `turn/end` event (`turn < N`), which is guaranteed to be
+ *     a clean closed-turn fork boundary for `ctx.sessions.fork({ sessionId, atSeq })`.
+ *   - For turn 1 (when no prior completed turn exists), `rewindAtSeq` is `null`
+ *     and `canRewindConversation` is `false`.
  * @param {any} session
  */
 export function readSessionCheckpoints(session) {
   const byTurn = new Map();
   const closingMessageIdByTurn = new Map();
+  const turnEndSeqByTurn = new Map();
+  const seenTurns = new Set();
+  let lastCompletedTurnEndSeq = null;
+  const rewindAtSeqByTurn = new Map();
+
   for (const event of session.snapshotEvents()) {
+    if (event.type === 'turn/start') {
+      const turn = event.data?.turn;
+      if (typeof turn === 'number') {
+        seenTurns.add(turn);
+        if (!rewindAtSeqByTurn.has(turn)) {
+          rewindAtSeqByTurn.set(turn, lastCompletedTurnEndSeq);
+        }
+      }
+      continue;
+    }
+    if (event.type === 'turn/end') {
+      const turn = event.data?.turn;
+      if (typeof turn === 'number') {
+        seenTurns.add(turn);
+        if (typeof event.seq === 'number') {
+          turnEndSeqByTurn.set(turn, event.seq);
+          lastCompletedTurnEndSeq = event.seq;
+        }
+      }
+      continue;
+    }
     if (event.type === 'assistant/message') {
       const turn = event.data?.turn;
       const message = event.data?.message;
       if (typeof turn === 'number' && typeof message?.id === 'string' && hasNonEmptyTextBlock(message)) {
+        seenTurns.add(turn);
         closingMessageIdByTurn.set(turn, message.id);
       }
       continue;
@@ -54,6 +110,7 @@ export function readSessionCheckpoints(session) {
     const data = record.data;
     if (!data || typeof data !== 'object' || typeof data.turn !== 'number') continue;
     if (data.phase === 'before' || data.phase === 'after' || data.phase === 'restored') {
+      seenTurns.add(data.turn);
       const entry = byTurn.get(data.turn) || { turn: data.turn, cwd: data.cwd };
       entry[data.phase] = data.snapshot;
       if (data.cwd) entry.cwd = data.cwd;
@@ -61,12 +118,28 @@ export function readSessionCheckpoints(session) {
       byTurn.set(data.turn, entry);
     }
   }
-  return [...byTurn.values()]
-    .map((entry) => ({
-      ...entry,
-      messageId: closingMessageIdByTurn.get(entry.turn) ?? null,
-    }))
-    .sort((left, right) => left.turn - right.turn);
+
+  const sortedTurns = [...seenTurns].sort((left, right) => left - right);
+  const results = [];
+  let fallbackPrevTurnEndSeq = null;
+  for (const turn of sortedTurns) {
+    const existing = byTurn.get(turn) || { turn };
+    const rewindAtSeq = rewindAtSeqByTurn.has(turn)
+      ? rewindAtSeqByTurn.get(turn)
+      : fallbackPrevTurnEndSeq;
+    const messageId = closingMessageIdByTurn.get(turn) ?? null;
+    const turnEndSeq = turnEndSeqByTurn.get(turn) ?? null;
+    if (typeof turnEndSeq === 'number') {
+      fallbackPrevTurnEndSeq = turnEndSeq;
+    }
+    results.push({
+      ...existing,
+      messageId,
+      rewindAtSeq: typeof rewindAtSeq === 'number' ? rewindAtSeq : null,
+      canRewindConversation: typeof rewindAtSeq === 'number',
+    });
+  }
+  return results;
 }
 
 export class TurnRollbackService extends Service {
@@ -75,6 +148,7 @@ export class TurnRollbackService extends Service {
   static Config = z.object({
     enabled: z.boolean().default(true),
     pinGitRefs: z.boolean().default(true),
+    storageDir: z.string().default(''),
   });
 
   constructor(ctx, config) {
@@ -118,11 +192,14 @@ export class TurnRollbackService extends Service {
 
   async captureBeforeTurn(session, turn) {
     const cwd = this.resolveCwd(session);
-    if (!(await isGitWorktree(cwd))) return;
+    if (!(await isSnapshotableDirectory(cwd))) return;
     const ref = this.config.pinGitRefs
       ? `refs/dsh-turn-rollback/${safeRefSegment(session.id)}/turn-${turn}-before`
       : undefined;
-    const snapshot = await captureSnapshot(cwd, ref);
+    const snapshot = await captureSnapshot(cwd, {
+      ref,
+      storageDir: this.config.storageDir,
+    });
     let turns = this.beforeBySession.get(session.id);
     if (!turns) {
       turns = new Map();
@@ -144,11 +221,14 @@ export class TurnRollbackService extends Service {
   async captureAfterTurn(session, turn) {
     const beforeEntry = this.beforeBySession.get(session.id)?.get(turn);
     const cwd = beforeEntry?.cwd ?? this.resolveCwd(session);
-    if (!(await isGitWorktree(cwd))) return;
+    if (!(await isSnapshotableDirectory(cwd))) return;
     const ref = this.config.pinGitRefs
       ? `refs/dsh-turn-rollback/${safeRefSegment(session.id)}/turn-${turn}-after`
       : undefined;
-    const snapshot = await captureSnapshot(cwd, ref);
+    const snapshot = await captureSnapshot(cwd, {
+      ref,
+      storageDir: this.config.storageDir,
+    });
     const changed = beforeEntry ? !sameSnapshot(beforeEntry.snapshot, snapshot) : true;
     try {
       appendPluginRecord(session, CHECKPOINT_RECORD_TYPE, {
@@ -178,6 +258,8 @@ export class TurnRollbackService extends Service {
       changed: Boolean(entry.changed),
       restored: Boolean(entry.restored),
       canRollback: Boolean(entry.before && entry.after && entry.changed && !entry.restored),
+      rewindAtSeq: typeof entry.rewindAtSeq === 'number' ? entry.rewindAtSeq : null,
+      canRewindConversation: Boolean(entry.canRewindConversation),
     }));
   }
 
@@ -205,7 +287,9 @@ export class TurnRollbackService extends Service {
       throw new Error('No post-turn baseline snapshot available to verify workspace integrity.');
     }
     const cwd = targetEntry.cwd || this.resolveCwd(session);
-    await restoreSnapshot(cwd, latestSnapshot, targetEntry.before);
+    await restoreSnapshot(cwd, latestSnapshot, targetEntry.before, {
+      storageDir: this.config.storageDir,
+    });
     appendPluginRecord(session, CHECKPOINT_RECORD_TYPE, {
       turn,
       phase: 'restored',
