@@ -2,9 +2,9 @@
  * Browser half of `dsh-turn-rollback`.
  * Registers an icon-action Rewind button + native DSH Menu popover in
  * `conversation.chat.assistant-actions`, matching DSH's 28x28 assistant action
- * bar (copy / branch / feedback) with 3 explicit rewind modes:
- *   1. Rewind conversation & code (restore workspace to before turn N + fork session)
- *   2. Rewind conversation only (keep code)
+ * bar (copy / branch / feedback) with unified "restore to after turn N" semantics:
+ *   1. Restore conversation & code (restore workspace to after turn N + fork session)
+ *   2. Restore conversation only (keep current code)
  *   3. Restore code only (keep conversation)
  */
 window.__ModuleLoader__.load({
@@ -32,30 +32,30 @@ window.__ModuleLoader__.load({
 
     const DICTIONARIES = {
       zh: {
-        'action.rewind': '回滚到第 {turn} 轮之前',
-        'action.rewinding': '正在回滚第 {turn} 轮…',
-        'menu.header': '回到第 {turn} 轮之前',
-        'menu.rewindBoth': '回滚会话并还原代码',
-        'menu.rewindConversation': '仅回滚会话（保留代码变更）',
+        'action.rewind': '恢复到第 {turn} 轮后',
+        'action.rewinding': '正在恢复到第 {turn} 轮后…',
+        'menu.header': '恢复到第 {turn} 轮后',
+        'menu.rewindBoth': '恢复会话并还原代码',
+        'menu.rewindConversation': '仅恢复会话（保留当前代码）',
         'menu.restoreCode': '仅还原代码（保留当前会话）',
         'menu.confirmLabel': '再次点击确认：{action}',
-        'menu.noPriorConversation': '第 1 轮之前无前置对话，可仅还原代码',
+        'menu.codeAlreadyAtTurn': '代码已处于第 {turn} 轮结束时的状态',
         'status.restored': '已还原代码',
-        'error.failed': '回滚失败',
-        'error.forkUnavailable': '当前环境不支持会话回滚',
+        'error.failed': '恢复失败',
+        'error.forkUnavailable': '当前环境不支持会话恢复',
       },
       en: {
-        'action.rewind': 'Rewind to before turn #{turn}',
-        'action.rewinding': 'Rewinding turn #{turn}…',
-        'menu.header': 'Rewind to before turn #{turn}',
-        'menu.rewindBoth': 'Rewind conversation & code',
-        'menu.rewindConversation': 'Rewind conversation only (keep code)',
+        'action.rewind': 'Restore to after turn #{turn}',
+        'action.rewinding': 'Restoring to after turn #{turn}…',
+        'menu.header': 'Restore to after turn #{turn}',
+        'menu.rewindBoth': 'Restore conversation & code',
+        'menu.rewindConversation': 'Restore conversation only (keep current code)',
         'menu.restoreCode': 'Restore code only (keep conversation)',
         'menu.confirmLabel': 'Click again to confirm: {action}',
-        'menu.noPriorConversation': 'No prior conversation before turn #1; restore code only',
+        'menu.codeAlreadyAtTurn': 'Code is already at the end of turn #{turn}',
         'status.restored': 'Code restored',
-        'error.failed': 'Rollback failed',
-        'error.forkUnavailable': 'Conversation rewind is unavailable',
+        'error.failed': 'Restore failed',
+        'error.forkUnavailable': 'Conversation restore is unavailable',
       },
     };
 
@@ -155,6 +155,85 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // Shared per-session checkpoints store so all mounted assistant-action buttons
+    // stay synchronized when new turns complete or when any turn restores code.
+    /** @type {Map<string, { checkpoints: any[], listeners: Set<(checkpoints: any[]) => void>, inFlight: Promise<any[]> | null, timers: Set<any> }>} */
+    const sessionCheckpointStores = new Map();
+
+    function getSessionStore(sessionId) {
+      let store = sessionCheckpointStores.get(sessionId);
+      if (!store) {
+        store = {
+          checkpoints: [],
+          listeners: new Set(),
+          inFlight: null,
+          timers: new Set(),
+        };
+        sessionCheckpointStores.set(sessionId, store);
+      }
+      return store;
+    }
+
+    function refreshSessionCheckpoints(sessionId, { force = false } = {}) {
+      if (!sessionId) return Promise.resolve([]);
+      const store = getSessionStore(sessionId);
+      if (store.inFlight && !force) return store.inFlight;
+      const request = window
+        .fetch(`${LIST_PATH}?sessionId=${encodeURIComponent(sessionId)}`, {
+          credentials: 'same-origin',
+        })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((payload) => {
+          if (payload && Array.isArray(payload.checkpoints)) {
+            store.checkpoints = payload.checkpoints;
+            for (const listener of store.listeners) {
+              try {
+                listener(store.checkpoints);
+              } catch {}
+            }
+          }
+          return store.checkpoints;
+        })
+        .catch(() => store.checkpoints)
+        .finally(() => {
+          if (store.inFlight === request) {
+            store.inFlight = null;
+          }
+        });
+      store.inFlight = request;
+      return request;
+    }
+
+    function scheduleSessionRefresh(sessionId, delays = [0, 350, 1000]) {
+      if (!sessionId) return;
+      const store = getSessionStore(sessionId);
+      for (const delay of delays) {
+        const timer = setTimeout(() => {
+          store.timers.delete(timer);
+          if (store.listeners.size === 0) return;
+          void refreshSessionCheckpoints(sessionId, { force: delay > 0 });
+        }, delay);
+        store.timers.add(timer);
+      }
+    }
+
+    function subscribeSessionCheckpoints(sessionId, listener) {
+      if (!sessionId) return () => {};
+      const store = getSessionStore(sessionId);
+      store.listeners.add(listener);
+      if (store.checkpoints.length > 0) {
+        listener(store.checkpoints);
+      }
+      return () => {
+        store.listeners.delete(listener);
+        if (store.listeners.size === 0) {
+          for (const timer of store.timers) clearTimeout(timer);
+          store.timers.clear();
+          sessionCheckpointStores.delete(sessionId);
+        }
+      };
+    }
+
     function RollbackAssistantAction(props) {
       const sessionId = props.sessionId;
       const messageId = props.messageId;
@@ -174,7 +253,6 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = React.useState(false);
       const [confirmAction, setConfirmAction] = React.useState(null);
       const [state, setState] = React.useState({ loading: false, statusKey: '', error: '' });
-      const loadedOnceRef = React.useRef(false);
 
       React.useEffect(() => {
         ensureStyles();
@@ -185,46 +263,31 @@ window.__ModuleLoader__.load({
       }, [open]);
 
       React.useEffect(() => {
-        let cancelled = false;
-        loadedOnceRef.current = false;
-        if (!sessionId || !messageId) return undefined;
-        const delays = [0, 350, 1000];
-        const timers = [];
-        const fetchOnce = () => {
-          window
-            .fetch(`${LIST_PATH}?sessionId=${encodeURIComponent(sessionId)}`, {
-              credentials: 'same-origin',
-            })
-            .then((res) => (res.ok ? res.json() : null))
-            .then((payload) => {
-              if (cancelled || !payload?.checkpoints) return;
-              const match = payload.checkpoints.find((entry) => entry.messageId === messageId);
-              if (match) {
-                loadedOnceRef.current = true;
-                setCheckpoint(match);
-                if (match.restored) {
-                  setState((prev) =>
-                    prev.statusKey ? prev : { loading: false, statusKey: 'status.restored', error: '' },
-                  );
-                }
-              }
-            })
-            .catch(() => {});
-        };
-        for (const delay of delays) {
-          const timer = setTimeout(() => {
-            if (!cancelled && !loadedOnceRef.current) fetchOnce();
-          }, delay);
-          timers.push(timer);
+        if (!sessionId || !messageId) {
+          setCheckpoint(null);
+          return undefined;
         }
-        return () => {
-          cancelled = true;
-          for (const timer of timers) clearTimeout(timer);
-        };
+        const unsubscribe = subscribeSessionCheckpoints(sessionId, (checkpoints) => {
+          const match = checkpoints.find((entry) => entry.messageId === messageId) || null;
+          setCheckpoint(match);
+          if (match) {
+            setState((prev) =>
+              prev.statusKey && (match.canRollback || !match.isCurrentCode)
+                ? { ...prev, statusKey: '' }
+                : prev,
+            );
+          }
+        });
+        // Whenever a new assistant message mounts (e.g. a new turn completes),
+        // refresh the shared store so both the new turn and all earlier turns update.
+        scheduleSessionRefresh(sessionId, [0, 350, 1000]);
+        return unsubscribe;
       }, [sessionId, messageId]);
 
+      const isLatestTurn = Boolean(checkpoint?.isLatestTurn);
       const canRollbackCode = Boolean(checkpoint?.canRollback);
       const canRewindConversation =
+        !isLatestTurn &&
         Boolean(checkpoint?.canRewindConversation) &&
         typeof checkpoint?.rewindAtSeq === 'number' &&
         canForkApi;
@@ -242,8 +305,16 @@ window.__ModuleLoader__.load({
         });
         const payload = await response.json();
         if (!response.ok) throw new Error(payload?.error || translate('error.failed'));
-        setCheckpoint((prev) => (prev ? { ...prev, canRollback: false, restored: true } : prev));
+        await refreshSessionCheckpoints(sessionId, { force: true });
       };
+
+      React.useEffect(() => {
+        if (!state.statusKey) return undefined;
+        const timer = setTimeout(() => {
+          setState((prev) => (prev.statusKey ? { ...prev, statusKey: '' } : prev));
+        }, 3000);
+        return () => clearTimeout(timer);
+      }, [state.statusKey]);
 
       const runForkConversation = async () => {
         if (typeof forkAndOpen !== 'function' || typeof checkpoint?.rewindAtSeq !== 'number') {
@@ -330,12 +401,12 @@ window.__ModuleLoader__.load({
         });
       }
 
-      if (!canRewindConversation && canRollbackCode && turnNumber === 1) {
-        menuItems.push({ type: 'separator', id: 'turn1-sep' });
+      if (!isLatestTurn && canRewindConversation && !canRollbackCode && turnNumber) {
+        menuItems.push({ type: 'separator', id: 'turn-code-synced-sep' });
         menuItems.push({
           type: 'label',
-          id: 'turn1-note',
-          text: translate('menu.noPriorConversation'),
+          id: 'turn-code-synced-note',
+          text: translate('menu.codeAlreadyAtTurn', { turn: turnNumber }),
         });
       }
 

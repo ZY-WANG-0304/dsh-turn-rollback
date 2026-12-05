@@ -5,9 +5,10 @@
  * - Records Shadow Git workspace checkpoints into the durable Session log via
  *   `appendPluginRecord(session, 'plugin:dsh-turn-rollback/checkpoint', ...)`
  *   without mutating the workspace's own `.git` directory or requiring a Git repo.
- * - Computes per-turn conversation rewind boundaries (`rewindAtSeq`,
- *   `canRewindConversation`) so the browser half (`./client`) can offer a
- *   3-mode Rewind menu right from `conversation.chat.assistant-actions`.
+ * - Uses a unified "restore to after turn N" anchor across all turns (aligned
+ *   with DSH's adjacent Fork button): `turn[N].after` for workspace code and
+ *   `turn[N].endSeq` for conversation fork boundaries, with reversible
+ *   `currentBaseline` tracking across `after` and `restored` events.
  * - Exposes authenticated HTTP routes under `ctx.connection.fetch` (when mounted)
  *   so the browser half (`./client`) can query checkpoint availability and trigger
  *   guarded turn rollbacks right from `conversation.chat.assistant-actions`.
@@ -52,36 +53,32 @@ function hasNonEmptyTextBlock(message) {
  * Extract per-turn rewind metadata and recorded Shadow Git checkpoints from a
  * DSH Session's durable log.
  *
- * Every completed turn with a closing assistant `messageId` is included even if
- * it made no workspace file changes (`changed: false`), so the UI can still
- * expose "Rewind conversation only" when a prior turn boundary exists.
- *
- * Semantics of `rewindAtSeq`:
- *   - Rolling back turn `N` restores workspace files to turn `N`'s `before`
- *     snapshot (i.e. the state right before turn `N` started / after turn `N-1`).
- *   - Matching that boundary, `rewindAtSeq` is the `seq` of the previous
- *     completed turn's `turn/end` event (`turn < N`), which is guaranteed to be
- *     a clean closed-turn fork boundary for `ctx.sessions.fork({ sessionId, atSeq })`.
- *   - For turn 1 (when no prior completed turn exists), `rewindAtSeq` is `null`
- *     and `canRewindConversation` is `false`.
+ * Unified anchor semantics (consistent across turn 1, middle turns, and latest turn):
+ *   - Turn N represents the state immediately AFTER turn N completed:
+ *     - Workspace code target: `turn[N].after`.
+ *     - Conversation fork boundary (`rewindAtSeq`): turn N's own `turn/end` `seq`.
+ *   - `currentBaseline` is the snapshot of the latest chronological checkpoint
+ *     record whose `phase` is `'after'` or `'restored'`.
+ *   - `isLatestTurn` is true iff `turn === maxCompletedTurn`.
+ *   - `isCurrentCode` is true iff `entry.after` matches `currentBaseline`.
+ *   - `canRollback` is true iff `entry.after` exists, `currentBaseline` exists,
+ *     and `!sameSnapshot(entry.after, currentBaseline)`.
+ *   - `canRewindConversation` is true iff `!isLatestTurn && typeof rewindAtSeq === 'number'`.
  * @param {any} session
  */
-export function readSessionCheckpoints(session) {
+export function readSessionCheckpointsState(session) {
   const byTurn = new Map();
   const closingMessageIdByTurn = new Map();
   const turnEndSeqByTurn = new Map();
   const seenTurns = new Set();
-  let lastCompletedTurnEndSeq = null;
-  const rewindAtSeqByTurn = new Map();
+  let currentBaseline = null;
+  let maxCompletedTurn = null;
 
   for (const event of session.snapshotEvents()) {
     if (event.type === 'turn/start') {
       const turn = event.data?.turn;
       if (typeof turn === 'number') {
         seenTurns.add(turn);
-        if (!rewindAtSeqByTurn.has(turn)) {
-          rewindAtSeqByTurn.set(turn, lastCompletedTurnEndSeq);
-        }
       }
       continue;
     }
@@ -91,7 +88,9 @@ export function readSessionCheckpoints(session) {
         seenTurns.add(turn);
         if (typeof event.seq === 'number') {
           turnEndSeqByTurn.set(turn, event.seq);
-          lastCompletedTurnEndSeq = event.seq;
+          if (maxCompletedTurn === null || turn > maxCompletedTurn) {
+            maxCompletedTurn = turn;
+          }
         }
       }
       continue;
@@ -116,30 +115,56 @@ export function readSessionCheckpoints(session) {
       if (data.cwd) entry.cwd = data.cwd;
       if (typeof data.changed === 'boolean') entry.changed = data.changed;
       byTurn.set(data.turn, entry);
+      if ((data.phase === 'after' || data.phase === 'restored') && data.snapshot) {
+        currentBaseline = data.snapshot;
+      }
     }
   }
 
   const sortedTurns = [...seenTurns].sort((left, right) => left - right);
-  const results = [];
-  let fallbackPrevTurnEndSeq = null;
+  if (maxCompletedTurn === null) {
+    for (const turn of sortedTurns) {
+      const existing = byTurn.get(turn);
+      if (existing?.after) {
+        if (maxCompletedTurn === null || turn > maxCompletedTurn) {
+          maxCompletedTurn = turn;
+        }
+      }
+    }
+  }
+
+  const entries = [];
   for (const turn of sortedTurns) {
     const existing = byTurn.get(turn) || { turn };
-    const rewindAtSeq = rewindAtSeqByTurn.has(turn)
-      ? rewindAtSeqByTurn.get(turn)
-      : fallbackPrevTurnEndSeq;
-    const messageId = closingMessageIdByTurn.get(turn) ?? null;
     const turnEndSeq = turnEndSeqByTurn.get(turn) ?? null;
-    if (typeof turnEndSeq === 'number') {
-      fallbackPrevTurnEndSeq = turnEndSeq;
-    }
-    results.push({
+    const rewindAtSeq = typeof turnEndSeq === 'number' ? turnEndSeq : null;
+    const messageId = closingMessageIdByTurn.get(turn) ?? null;
+    const isLatestTurn = maxCompletedTurn !== null && turn === maxCompletedTurn;
+    const isCurrentCode = Boolean(
+      existing.after && currentBaseline && sameSnapshot(existing.after, currentBaseline),
+    );
+    const canRollback = Boolean(
+      existing.after && currentBaseline && !sameSnapshot(existing.after, currentBaseline),
+    );
+    const canRewindConversation = Boolean(!isLatestTurn && typeof rewindAtSeq === 'number');
+    entries.push({
       ...existing,
       messageId,
-      rewindAtSeq: typeof rewindAtSeq === 'number' ? rewindAtSeq : null,
-      canRewindConversation: typeof rewindAtSeq === 'number',
+      rewindAtSeq,
+      isLatestTurn,
+      isCurrentCode,
+      canRollback,
+      canRewindConversation,
     });
   }
-  return results;
+  return { entries, currentBaseline, maxCompletedTurn };
+}
+
+/**
+ * @param {any} session
+ */
+export function readSessionCheckpoints(session) {
+  return readSessionCheckpointsState(session).entries;
 }
 
 export class TurnRollbackService extends Service {
@@ -252,20 +277,22 @@ export class TurnRollbackService extends Service {
     await this.waitForSession(sessionId);
     const session = this.ctx.sessions.get(sessionId);
     if (!session) return [];
-    const entries = readSessionCheckpoints(session);
+    const { entries } = readSessionCheckpointsState(session);
     return entries.map((entry) => ({
       turn: entry.turn,
       messageId: entry.messageId ?? null,
       changed: Boolean(entry.changed),
       restored: Boolean(entry.restored),
-      canRollback: Boolean(entry.before && entry.after && entry.changed && !entry.restored),
+      isLatestTurn: Boolean(entry.isLatestTurn),
+      isCurrentCode: Boolean(entry.isCurrentCode),
+      canRollback: Boolean(entry.canRollback),
       rewindAtSeq: typeof entry.rewindAtSeq === 'number' ? entry.rewindAtSeq : null,
       canRewindConversation: Boolean(entry.canRewindConversation),
     }));
   }
 
   /**
-   * Roll back the workspace of `sessionId` to the state captured right before `turn`.
+   * Restore the workspace of `sessionId` to the state captured at the end of `turn` (`turn[N].after`).
    * @param {string} sessionId
    * @param {number} turn
    */
@@ -277,25 +304,23 @@ export class TurnRollbackService extends Service {
     if (agent && agent.status === 'running') {
       throw new Error('Cannot rollback while the agent is still running a turn.');
     }
-    const entries = readSessionCheckpoints(session);
+    const { entries, currentBaseline } = readSessionCheckpointsState(session);
     const targetEntry = entries.find((entry) => entry.turn === turn);
-    if (!targetEntry?.before) {
-      throw new Error(`No pre-turn checkpoint recorded for turn ${turn}.`);
+    if (!targetEntry?.after) {
+      throw new Error(`No post-turn checkpoint recorded for turn ${turn}.`);
     }
-    const latestWithAfter = [...entries].reverse().find((entry) => entry.after);
-    const latestSnapshot = latestWithAfter?.after ?? targetEntry.after;
-    if (!latestSnapshot) {
+    if (!currentBaseline) {
       throw new Error('No post-turn baseline snapshot available to verify workspace integrity.');
     }
     const cwd = targetEntry.cwd || this.resolveCwd(session);
-    await restoreSnapshot(cwd, latestSnapshot, targetEntry.before, {
+    await restoreSnapshot(cwd, currentBaseline, targetEntry.after, {
       storageDir: this.config.storageDir,
     });
     appendPluginRecord(session, CHECKPOINT_RECORD_TYPE, {
       turn,
       phase: 'restored',
       cwd,
-      snapshot: targetEntry.before,
+      snapshot: targetEntry.after,
     });
     return { ok: true, turn, cwd };
   }

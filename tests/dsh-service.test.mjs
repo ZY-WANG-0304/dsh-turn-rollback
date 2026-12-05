@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -16,7 +16,7 @@ import TurnRollbackService, {
   readSessionCheckpoints,
 } from '../src/index.mjs';
 
-test('TurnRollbackService captures per-turn Shadow Git checkpoints, computes rewindAtSeq, and restores safely', async () => {
+test('TurnRollbackService uses unified restore-to-after-turn-N semantics with bidirectional code restore and ignored-file safety', async () => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-turn-rollback-svc-'));
   const repoDir = join(root, 'workspace');
   const storageDir = join(root, 'shadow-storage');
@@ -25,8 +25,12 @@ test('TurnRollbackService captures per-turn Shadow Git checkpoints, computes rew
     execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir });
     execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
     execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
+    writeFileSync(join(repoDir, '.gitignore'), '.env\nnode_modules/\n');
+    writeFileSync(join(repoDir, '.env'), 'SECRET=keep\n');
+    mkdirSync(join(repoDir, 'node_modules', 'pkg'), { recursive: true });
+    writeFileSync(join(repoDir, 'node_modules', 'pkg', 'index.js'), 'module.exports = 42;\n');
     writeFileSync(join(repoDir, 'app.js'), 'export const v = 1;\n');
-    execFileSync('git', ['add', 'app.js'], { cwd: repoDir });
+    execFileSync('git', ['add', '.gitignore', 'app.js'], { cwd: repoDir });
     execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir });
 
     assert.equal(CHECKPOINT_RECORD_TYPE, 'plugin:dsh-turn-rollback/checkpoint');
@@ -42,7 +46,7 @@ test('TurnRollbackService captures per-turn Shadow Git checkpoints, computes rew
       const sessionId = SessionId('rollback-standalone-1');
       const session = ctx.sessions.create(sessionId, { meta: { cwd: repoDir } });
 
-      // Turn 1: modifies app.js (no prior conversation to rewind to)
+      // Turn 1: modifies app.js -> v = 2
       session.append('turn/start', { turn: 1 });
       await ctx.turnRollback.waitForSession(sessionId);
       session.append('step/start', { turn: 1, step: 1 });
@@ -64,7 +68,16 @@ test('TurnRollbackService captures per-turn Shadow Git checkpoints, computes rew
       const turn1End = session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
       await ctx.turnRollback.waitForSession(sessionId);
 
-      // Turn 2: conversation-only (NO code changes) -> canRewindConversation=true, canRollback=false
+      // After Turn 1 only: Turn 1 is latest turn & current code -> hidden (both false)
+      const listAfterTurn1 = await ctx.turnRollback.listCheckpoints(sessionId);
+      assert.equal(listAfterTurn1.length, 1);
+      assert.equal(listAfterTurn1[0].isLatestTurn, true);
+      assert.equal(listAfterTurn1[0].isCurrentCode, true);
+      assert.equal(listAfterTurn1[0].canRollback, false);
+      assert.equal(listAfterTurn1[0].canRewindConversation, false);
+      assert.equal(listAfterTurn1[0].rewindAtSeq, turn1End.seq);
+
+      // Turn 2: conversation-only (NO code changes)
       session.append('turn/start', { turn: 2 });
       await ctx.turnRollback.waitForSession(sessionId);
       session.append('step/start', { turn: 2, step: 1 });
@@ -85,7 +98,23 @@ test('TurnRollbackService captures per-turn Shadow Git checkpoints, computes rew
       const turn2End = session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
       await ctx.turnRollback.waitForSession(sessionId);
 
-      // Turn 3: modifies app.js again -> BOTH canRewindConversation=true AND canRollback=true
+      // After Turn 2 (conversation-only follow-up):
+      // - Turn 1: historical turn with same code as current -> canRollback=false, canRewindConversation=true
+      // - Turn 2: latest turn & current code -> hidden (both false)
+      const listAfterTurn2 = await ctx.turnRollback.listCheckpoints(sessionId);
+      assert.equal(listAfterTurn2.length, 2);
+      assert.equal(listAfterTurn2[0].isLatestTurn, false);
+      assert.equal(listAfterTurn2[0].isCurrentCode, true);
+      assert.equal(listAfterTurn2[0].canRollback, false);
+      assert.equal(listAfterTurn2[0].canRewindConversation, true);
+      assert.equal(listAfterTurn2[0].rewindAtSeq, turn1End.seq);
+      assert.equal(listAfterTurn2[1].isLatestTurn, true);
+      assert.equal(listAfterTurn2[1].isCurrentCode, true);
+      assert.equal(listAfterTurn2[1].canRollback, false);
+      assert.equal(listAfterTurn2[1].canRewindConversation, false);
+      assert.equal(listAfterTurn2[1].rewindAtSeq, turn2End.seq);
+
+      // Turn 3: modifies app.js -> v = 3 AND adds extra.js
       session.append('turn/start', { turn: 3 });
       await ctx.turnRollback.waitForSession(sessionId);
       session.append('step/start', { turn: 3, step: 1 });
@@ -95,6 +124,7 @@ test('TurnRollbackService captures per-turn Shadow Git checkpoints, computes rew
         { surfaceOp: 'append' },
       );
       writeFileSync(join(repoDir, 'app.js'), 'export const v = 3;\n');
+      writeFileSync(join(repoDir, 'extra.js'), 'export const extra = true;\n');
       const assistantMsg3 = createAssistantMessage({
         content: [{ type: 'text', text: 'Updated app.js to v = 3.' }],
       });
@@ -104,7 +134,7 @@ test('TurnRollbackService captures per-turn Shadow Git checkpoints, computes rew
         { surfaceOp: 'append' },
       );
       session.append('step/end', { turn: 3, step: 1 });
-      session.append('turn/end', { turn: 3, reason: { kind: 'completed' } });
+      const turn3End = session.append('turn/end', { turn: 3, reason: { kind: 'completed' } });
       await ctx.turnRollback.waitForSession(sessionId);
 
       // User's repo .git must NOT have refs/dsh-turn-rollback
@@ -117,40 +147,72 @@ test('TurnRollbackService captures per-turn Shadow Git checkpoints, computes rew
       const list = await ctx.turnRollback.listCheckpoints(sessionId);
       assert.equal(list.length, 3);
 
+      // Turn 1: historical turn, code differs from Turn 3 -> both enabled
       assert.equal(list[0].turn, 1);
       assert.equal(list[0].messageId, assistantMsg1.id);
       assert.equal(list[0].changed, true);
+      assert.equal(list[0].isLatestTurn, false);
+      assert.equal(list[0].isCurrentCode, false);
       assert.equal(list[0].canRollback, true);
-      assert.equal(list[0].canRewindConversation, false);
-      assert.equal(list[0].rewindAtSeq, null);
-      assert.equal(list[0].restored, false);
+      assert.equal(list[0].canRewindConversation, true);
+      assert.equal(list[0].rewindAtSeq, turn1End.seq);
 
+      // Turn 2: historical turn (same tree as Turn 1), differs from Turn 3 -> both enabled
       assert.equal(list[1].turn, 2);
       assert.equal(list[1].messageId, assistantMsg2.id);
       assert.equal(list[1].changed, false);
-      assert.equal(list[1].canRollback, false);
+      assert.equal(list[1].isLatestTurn, false);
+      assert.equal(list[1].isCurrentCode, false);
+      assert.equal(list[1].canRollback, true);
       assert.equal(list[1].canRewindConversation, true);
-      assert.equal(list[1].rewindAtSeq, turn1End.seq);
+      assert.equal(list[1].rewindAtSeq, turn2End.seq);
 
+      // Turn 3: latest turn & current code -> hidden (both false)
       assert.equal(list[2].turn, 3);
       assert.equal(list[2].messageId, assistantMsg3.id);
       assert.equal(list[2].changed, true);
-      assert.equal(list[2].canRollback, true);
-      assert.equal(list[2].canRewindConversation, true);
-      assert.equal(list[2].rewindAtSeq, turn2End.seq);
+      assert.equal(list[2].isLatestTurn, true);
+      assert.equal(list[2].isCurrentCode, true);
+      assert.equal(list[2].canRollback, false);
+      assert.equal(list[2].canRewindConversation, false);
+      assert.equal(list[2].rewindAtSeq, turn3End.seq);
 
-      // Restore turn 3 -> app.js reverts to v = 2
-      await ctx.turnRollback.rollbackTurn(sessionId, 3);
+      // Bidirectional code restore #1: Turn 3 -> Turn 1 (disk reverts to end of Turn 1: v = 2, extra.js removed)
+      await ctx.turnRollback.rollbackTurn(sessionId, 1);
       assert.equal(readFileSync(join(repoDir, 'app.js'), 'utf8'), 'export const v = 2;\n');
+      assert.equal(existsSync(join(repoDir, 'extra.js')), false);
+      // Ignored files remain intact
+      assert.equal(readFileSync(join(repoDir, '.env'), 'utf8'), 'SECRET=keep\n');
+      assert.equal(readFileSync(join(repoDir, 'node_modules', 'pkg', 'index.js'), 'utf8'), 'module.exports = 42;\n');
 
-      const afterRestore = readSessionCheckpoints(session);
-      assert.ok(afterRestore[2].restored);
-      const listAfter = await ctx.turnRollback.listCheckpoints(sessionId);
-      assert.equal(listAfter[2].canRollback, false);
-      assert.equal(listAfter[2].restored, true);
-      // Conversation rewind metadata remains available after code restore
-      assert.equal(listAfter[2].canRewindConversation, true);
-      assert.equal(listAfter[2].rewindAtSeq, turn2End.seq);
+      const afterRestoreTo1 = readSessionCheckpoints(session);
+      assert.ok(afterRestoreTo1[0].restored);
+      const listAtTurn1Code = await ctx.turnRollback.listCheckpoints(sessionId);
+      // Turn 1 & Turn 2 match current baseline -> canRollback=false, canRewindConversation=true
+      assert.equal(listAtTurn1Code[0].canRollback, false);
+      assert.equal(listAtTurn1Code[0].isCurrentCode, true);
+      assert.equal(listAtTurn1Code[0].canRewindConversation, true);
+      assert.equal(listAtTurn1Code[1].canRollback, false);
+      assert.equal(listAtTurn1Code[1].isCurrentCode, true);
+      assert.equal(listAtTurn1Code[1].canRewindConversation, true);
+      // Turn 3 (latest turn) now differs from current baseline -> canRollback=true, canRewindConversation=false
+      assert.equal(listAtTurn1Code[2].isLatestTurn, true);
+      assert.equal(listAtTurn1Code[2].isCurrentCode, false);
+      assert.equal(listAtTurn1Code[2].canRollback, true);
+      assert.equal(listAtTurn1Code[2].canRewindConversation, false);
+
+      // Bidirectional code restore #2: back to Turn 3 (disk restores v = 3 AND extra.js, ignored files intact)
+      await ctx.turnRollback.rollbackTurn(sessionId, 3);
+      assert.equal(readFileSync(join(repoDir, 'app.js'), 'utf8'), 'export const v = 3;\n');
+      assert.equal(readFileSync(join(repoDir, 'extra.js'), 'utf8'), 'export const extra = true;\n');
+      assert.equal(readFileSync(join(repoDir, '.env'), 'utf8'), 'SECRET=keep\n');
+      assert.equal(readFileSync(join(repoDir, 'node_modules', 'pkg', 'index.js'), 'utf8'), 'module.exports = 42;\n');
+
+      const listBackAtTurn3 = await ctx.turnRollback.listCheckpoints(sessionId);
+      assert.equal(listBackAtTurn3[0].canRollback, true);
+      assert.equal(listBackAtTurn3[0].isCurrentCode, false);
+      assert.equal(listBackAtTurn3[2].canRollback, false);
+      assert.equal(listBackAtTurn3[2].isCurrentCode, true);
     } finally {
       await ctx.fiber.dispose();
     }
@@ -207,13 +269,34 @@ test('TurnRollbackService synchronizes pre-turn capture via agent/pre-step water
       // Mutate file immediately after pre-step resolves — before snapshot must already hold `before-turn-1\n`.
       writeFileSync(join(workspaceDir, 'note.txt'), 'after-turn-1\n');
       session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+      await ctx.turnRollback.waitForSession(sessionId);
+
+      // Turn 2 also mutates note.txt so Turn 1's post-turn snapshot (`after-turn-1\n`) can be restored.
+      session.append('turn/start', { turn: 2 });
+      const decision2 = await ctx.waterfall(
+        'agent/pre-step',
+        {
+          agent: fakeAgent,
+          messages: [],
+          turn: 2,
+          step: 1,
+          signal: controller.signal,
+          modelSelection: { provider: 'mock', model: 'mock-1' },
+        },
+        () => Promise.resolve({ kind: 'enter', messages: [] }),
+      );
+      assert.equal(decision2.kind, 'enter');
+      writeFileSync(join(workspaceDir, 'note.txt'), 'after-turn-2\n');
+      session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
 
       const checkpoints = await ctx.turnRollback.listCheckpoints(sessionId);
-      assert.equal(checkpoints.length, 1);
+      assert.equal(checkpoints.length, 2);
+      assert.equal(checkpoints[0].changed, true);
       assert.equal(checkpoints[0].canRollback, true);
+      assert.equal(checkpoints[1].canRollback, false);
 
       await ctx.turnRollback.rollbackTurn(sessionId, 1);
-      assert.equal(readFileSync(join(workspaceDir, 'note.txt'), 'utf8'), 'before-turn-1\n');
+      assert.equal(readFileSync(join(workspaceDir, 'note.txt'), 'utf8'), 'after-turn-1\n');
     } finally {
       await ctx.fiber.dispose();
     }
