@@ -1,7 +1,8 @@
 /**
  * Cordis service plugin `dsh-turn-rollback`:
- * - Listens to DSH `turn/start` and `turn/end` events across all sessions (both
- *   native LLM turns and external CLI turns).
+ * - Captures an initial Shadow Git baseline before turn 1 (via `turn/start` +
+ *   `agent/pre-step`) and a post-turn Shadow Git checkpoint after every `turn/end`
+ *   (covering both native LLM turns and external CLI turns).
  * - Records Shadow Git workspace checkpoints into the durable Session log via
  *   `appendPluginRecord(session, 'plugin:dsh-turn-rollback/checkpoint', ...)`
  *   without mutating the workspace's own `.git` directory or requiring a Git repo.
@@ -19,17 +20,6 @@ import z from '@deepseek-ai/schemastery';
 import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session';
 import {
   captureSnapshot,
-  ensureShadowRepo,
-  isGitWorktree,
-  isSnapshotableDirectory,
-  restoreSnapshot,
-  sameSnapshot,
-} from './checkpoint.mjs';
-
-export {
-  captureSnapshot,
-  ensureShadowRepo,
-  isGitWorktree,
   isSnapshotableDirectory,
   restoreSnapshot,
   sameSnapshot,
@@ -39,24 +29,14 @@ export const CHECKPOINT_RECORD_TYPE = 'plugin:dsh-turn-rollback/checkpoint';
 export const CHECKPOINTS_LIST_PATH = '/api/dsh-turn-rollback/checkpoints';
 export const CHECKPOINT_RESTORE_PATH = '/api/dsh-turn-rollback/restore';
 
-function safeRefSegment(value) {
-  return String(value).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64);
-}
-
 function hasNonEmptyTextBlock(message) {
   const blocks = message?.content;
   if (!Array.isArray(blocks)) return false;
   return blocks.some((block) => block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '');
 }
 
-function extractRealUserPrompt(eventData) {
-  const message =
-    eventData && typeof eventData === 'object' && eventData.message && typeof eventData.message === 'object'
-      ? eventData.message
-      : eventData;
-  if (!message || typeof message !== 'object') return null;
-  if (message.source?.kind !== 'user') return null;
-  const blocks = message.content;
+function extractUserPromptText(message) {
+  const blocks = message?.content;
   if (!Array.isArray(blocks)) return null;
   const parts = [];
   for (const block of blocks) {
@@ -117,14 +97,11 @@ export function readSessionCheckpointsState(session) {
       continue;
     }
     if (event.type === 'user/message') {
-      const message =
-        event.data && typeof event.data === 'object' && event.data.message && typeof event.data.message === 'object'
-          ? event.data.message
-          : event.data;
+      const message = event.data;
       if (message?.source?.kind === 'user' && typeof event.seq === 'number') {
         realUserMessages.push({
           seq: event.seq,
-          prompt: extractRealUserPrompt(event.data),
+          prompt: extractUserPromptText(message),
         });
       }
       continue;
@@ -143,12 +120,13 @@ export function readSessionCheckpointsState(session) {
     const data = record.data;
     if (!data || typeof data !== 'object' || typeof data.turn !== 'number') continue;
     if (data.phase === 'before' || data.phase === 'after' || data.phase === 'restored') {
-      seenTurns.add(data.turn);
-      const entry = byTurn.get(data.turn) || { turn: data.turn, cwd: data.cwd };
-      entry[data.phase] = data.snapshot;
-      if (data.cwd) entry.cwd = data.cwd;
-      if (typeof data.changed === 'boolean') entry.changed = data.changed;
-      byTurn.set(data.turn, entry);
+      if (data.turn > 0) {
+        seenTurns.add(data.turn);
+        const entry = byTurn.get(data.turn) || { turn: data.turn, cwd: data.cwd };
+        entry[data.phase] = data.snapshot;
+        if (data.cwd) entry.cwd = data.cwd;
+        byTurn.set(data.turn, entry);
+      }
       if ((data.phase === 'after' || data.phase === 'restored') && data.snapshot) {
         currentBaseline = data.snapshot;
       }
@@ -214,7 +192,6 @@ export class TurnRollbackService extends Service {
 
   static Config = z.object({
     enabled: z.boolean().default(true),
-    pinGitRefs: z.boolean().default(true),
     storageDir: z.string().default(''),
   });
 
@@ -223,24 +200,64 @@ export class TurnRollbackService extends Service {
     this.config = config;
     /** @type {Map<string, Promise<void>>} */
     this.sessionChains = new Map();
-    /** @type {Map<string, Map<number, any>>} */
-    this.beforeBySession = new Map();
+    /** @type {Map<string, Promise<void>>} */
+    this.workspaceLocks = new Map();
+    /** @type {Set<string>} */
+    this.turnOneBeforeCaptured = new Set();
   }
 
   enqueue(sessionId, task) {
     const previous = this.sessionChains.get(sessionId) ?? Promise.resolve();
-    const next = previous
-      .then(task, task)
-      .catch((error) => {
-        this.ctx.logger?.warn(`turn-rollback[${sessionId}]: ${error?.message || error}`);
-      })
+    const run = previous.then(task, task);
+    const settled = run
+      .then(
+        () => {},
+        (error) => {
+          this.ctx.logger?.warn(`turn-rollback[${sessionId}]: ${error?.message || error}`);
+        },
+      )
       .finally(() => {
-        if (this.sessionChains.get(sessionId) === next) {
+        if (this.sessionChains.get(sessionId) === settled) {
           this.sessionChains.delete(sessionId);
         }
       });
-    this.sessionChains.set(sessionId, next);
-    return next;
+    this.sessionChains.set(sessionId, settled);
+    return settled;
+  }
+
+  enqueueExclusive(sessionId, task) {
+    const previous = this.sessionChains.get(sessionId) ?? Promise.resolve();
+    const run = previous.then(task, task);
+    const settled = run
+      .then(
+        () => {},
+        () => {},
+      )
+      .finally(() => {
+        if (this.sessionChains.get(sessionId) === settled) {
+          this.sessionChains.delete(sessionId);
+        }
+      });
+    this.sessionChains.set(sessionId, settled);
+    return run;
+  }
+
+  withWorkspaceLock(cwd, task) {
+    const key = String(cwd || '');
+    const previous = this.workspaceLocks.get(key) ?? Promise.resolve();
+    const run = previous.then(task, task);
+    const settled = run
+      .then(
+        () => {},
+        () => {},
+      )
+      .finally(() => {
+        if (this.workspaceLocks.get(key) === settled) {
+          this.workspaceLocks.delete(key);
+        }
+      });
+    this.workspaceLocks.set(key, settled);
+    return run;
   }
 
   resolveCwd(session) {
@@ -257,26 +274,22 @@ export class TurnRollbackService extends Service {
     await (this.sessionChains.get(sessionId) ?? Promise.resolve());
   }
 
-  async captureBeforeTurn(session, turn) {
-    if (this.beforeBySession.get(session.id)?.has(turn)) return;
+  async captureInitialBeforeTurn(session) {
+    if (this.turnOneBeforeCaptured.has(session.id)) return;
+    const { entries } = readSessionCheckpointsState(session);
+    if (entries.some((entry) => entry.turn === 1 && entry.before)) {
+      this.turnOneBeforeCaptured.add(session.id);
+      return;
+    }
     const cwd = this.resolveCwd(session);
     if (!(await isSnapshotableDirectory(cwd))) return;
-    const ref = this.config.pinGitRefs
-      ? `refs/dsh-turn-rollback/${safeRefSegment(session.id)}/turn-${turn}-before`
-      : undefined;
     const snapshot = await captureSnapshot(cwd, {
-      ref,
       storageDir: this.config.storageDir,
     });
-    let turns = this.beforeBySession.get(session.id);
-    if (!turns) {
-      turns = new Map();
-      this.beforeBySession.set(session.id, turns);
-    }
-    turns.set(turn, { cwd, snapshot });
+    this.turnOneBeforeCaptured.add(session.id);
     try {
       appendPluginRecord(session, CHECKPOINT_RECORD_TYPE, {
-        turn,
+        turn: 1,
         phase: 'before',
         cwd,
         snapshot,
@@ -287,27 +300,61 @@ export class TurnRollbackService extends Service {
   }
 
   async captureAfterTurn(session, turn) {
-    const beforeEntry = this.beforeBySession.get(session.id)?.get(turn);
-    const cwd = beforeEntry?.cwd ?? this.resolveCwd(session);
+    const cwd = this.resolveCwd(session);
     if (!(await isSnapshotableDirectory(cwd))) return;
-    const ref = this.config.pinGitRefs
-      ? `refs/dsh-turn-rollback/${safeRefSegment(session.id)}/turn-${turn}-after`
-      : undefined;
     const snapshot = await captureSnapshot(cwd, {
-      ref,
       storageDir: this.config.storageDir,
     });
-    const changed = beforeEntry ? !sameSnapshot(beforeEntry.snapshot, snapshot) : true;
     try {
       appendPluginRecord(session, CHECKPOINT_RECORD_TYPE, {
         turn,
         phase: 'after',
         cwd,
-        changed,
         snapshot,
       });
     } catch {
       // Session disposed
+    }
+  }
+
+  /**
+   * Seeded (forked) sessions slice the parent log at `turn[N].endSeq`, which omits
+   * the parent's `phase: 'after'` checkpoint appended just after `turn/end` and may
+   * inherit a stale `currentBaseline` if the user forked without restoring code.
+   * Re-anchor the boundary turn's `after` snapshot (when missing) and align
+   * `currentBaseline` with the live workspace at fork creation time.
+   */
+  async initializeSeededSession(session) {
+    if (!session?.header?.isSeeded) return;
+    const { entries, currentBaseline, maxCompletedTurn } = readSessionCheckpointsState(session);
+    const boundaryEntry =
+      maxCompletedTurn !== null ? entries.find((entry) => entry.turn === maxCompletedTurn) : null;
+    const missingBoundaryAfter = Boolean(boundaryEntry && !boundaryEntry.after);
+
+    const cwd = this.resolveCwd(session);
+    if (!(await isSnapshotableDirectory(cwd))) return;
+    const liveSnapshot = await captureSnapshot(cwd, {
+      storageDir: this.config.storageDir,
+    });
+
+    try {
+      if (missingBoundaryAfter) {
+        appendPluginRecord(session, CHECKPOINT_RECORD_TYPE, {
+          turn: maxCompletedTurn,
+          phase: 'after',
+          cwd,
+          snapshot: liveSnapshot,
+        });
+      } else if (!currentBaseline || !sameSnapshot(currentBaseline, liveSnapshot)) {
+        appendPluginRecord(session, CHECKPOINT_RECORD_TYPE, {
+          turn: 0,
+          phase: 'restored',
+          cwd,
+          snapshot: liveSnapshot,
+        });
+      }
+    } catch {
+      // Session disposed before async git finished
     }
   }
 
@@ -323,8 +370,6 @@ export class TurnRollbackService extends Service {
     return entries.map((entry) => ({
       turn: entry.turn,
       messageId: entry.messageId ?? null,
-      changed: Boolean(entry.changed),
-      restored: Boolean(entry.restored),
       isLatestTurn: Boolean(entry.isLatestTurn),
       isCurrentCode: Boolean(entry.isCurrentCode),
       canRollback: Boolean(entry.canRollback),
@@ -342,54 +387,67 @@ export class TurnRollbackService extends Service {
    * @param {number} turn
    */
   async rollbackTurn(sessionId, turn) {
-    await this.waitForSession(sessionId);
-    const session = this.ctx.sessions.get(sessionId);
-    if (!session) throw new Error(`Session "${sessionId}" is not active.`);
-    const agent = this.ctx.get?.('agents')?.get(sessionId);
-    if (agent && agent.status === 'running') {
-      throw new Error('Cannot rollback while the agent is still running a turn.');
-    }
-    const { entries, currentBaseline } = readSessionCheckpointsState(session);
-    const targetEntry = entries.find((entry) => entry.turn === turn);
-    if (!targetEntry?.after) {
-      throw new Error(`No post-turn checkpoint recorded for turn ${turn}.`);
-    }
-    if (!currentBaseline) {
-      throw new Error('No post-turn baseline snapshot available to verify workspace integrity.');
-    }
-    const cwd = targetEntry.cwd || this.resolveCwd(session);
-    await restoreSnapshot(cwd, currentBaseline, targetEntry.after, {
-      storageDir: this.config.storageDir,
+    return this.enqueueExclusive(sessionId, async () => {
+      const session = this.ctx.sessions.get(sessionId);
+      if (!session) throw new Error(`Session "${sessionId}" is not active.`);
+      const agent = this.ctx.get?.('agents')?.get(sessionId);
+      if (agent && agent.status === 'running') {
+        throw new Error('Cannot rollback while the agent is still running a turn.');
+      }
+      const { entries, currentBaseline } = readSessionCheckpointsState(session);
+      const targetEntry = entries.find((entry) => entry.turn === turn);
+      if (!targetEntry?.after) {
+        throw new Error(`No post-turn checkpoint recorded for turn ${turn}.`);
+      }
+      if (!currentBaseline) {
+        throw new Error('No post-turn baseline snapshot available to verify workspace integrity.');
+      }
+      const cwd = targetEntry.cwd || this.resolveCwd(session);
+      return this.withWorkspaceLock(cwd, async () => {
+        await restoreSnapshot(cwd, currentBaseline, targetEntry.after, {
+          storageDir: this.config.storageDir,
+        });
+        appendPluginRecord(session, CHECKPOINT_RECORD_TYPE, {
+          turn,
+          phase: 'restored',
+          cwd,
+          snapshot: targetEntry.after,
+        });
+        return { ok: true, turn, cwd };
+      });
     });
-    appendPluginRecord(session, CHECKPOINT_RECORD_TYPE, {
-      turn,
-      phase: 'restored',
-      cwd,
-      snapshot: targetEntry.after,
-    });
-    return { ok: true, turn, cwd };
   }
 
   async [Service.init]() {
     if (!this.config.enabled) return;
 
+    this.ctx.on('session/created', (session) => {
+      if (session?.header?.isSeeded) {
+        void this.enqueue(session.id, () => this.initializeSeededSession(session));
+      }
+    });
+
     this.ctx.on('session/event', (session, event) => {
       if (event.type === 'turn/start') {
         const turn = event.data.turn;
-        void this.enqueue(session.id, () => this.captureBeforeTurn(session, turn));
+        if (turn === 1) {
+          void this.enqueue(session.id, () => this.captureInitialBeforeTurn(session));
+        }
       } else if (event.type === 'turn/end') {
         const turn = event.data.turn;
         void this.enqueue(session.id, () => this.captureAfterTurn(session, turn));
       }
     });
 
-    // Synchronize via DSH's standard `agent/pre-step` waterfall hook so neither native
-    // nor external agent loops race ahead of the pre-turn `before` snapshot capture.
+    // Synchronize via DSH's standard `agent/pre-step` waterfall hook:
+    // - Turn 1: ensure the initial `before` baseline finishes before step 1 runs.
+    // - Intermediate turns: await any pending `after` snapshot from the previous
+    //   turn so the next turn never races ahead and mutates files mid-snapshot.
     this.ctx.on('agent/pre-step', async ({ agent, turn, step, signal }, next) => {
       const session = agent?.session;
       if (step === 1 && session && !signal?.aborted) {
-        if (typeof turn === 'number' && !this.beforeBySession.get(session.id)?.has(turn)) {
-          await this.enqueue(session.id, () => this.captureBeforeTurn(session, turn));
+        if (turn === 1 && !this.turnOneBeforeCaptured.has(session.id)) {
+          await this.enqueue(session.id, () => this.captureInitialBeforeTurn(session));
         } else {
           await this.waitForSession(session.id);
         }
@@ -398,7 +456,7 @@ export class TurnRollbackService extends Service {
     });
 
     this.ctx.on('session/disposed', (session) => {
-      this.beforeBySession.delete(session.id);
+      this.turnOneBeforeCaptured.delete(session.id);
     });
 
     this.ctx.inject(['connection'], (connCtx) => {

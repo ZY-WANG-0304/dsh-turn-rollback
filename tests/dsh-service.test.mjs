@@ -41,7 +41,7 @@ test('TurnRollbackService uses unified restore-to-after-turn-N semantics with bi
     await ctx.plugin(SessionStore).await();
     await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: repoDir }).await();
-    await ctx.plugin(TurnRollbackService, { enabled: true, pinGitRefs: true, storageDir }).await();
+    await ctx.plugin(TurnRollbackService, { enabled: true, storageDir }).await();
     try {
       const sessionId = SessionId('rollback-standalone-1');
       const session = ctx.sessions.create(sessionId, { meta: { cwd: repoDir } });
@@ -153,7 +153,6 @@ test('TurnRollbackService uses unified restore-to-after-turn-N semantics with bi
       // Turn 1: historical turn, code differs from Turn 3 -> both enabled
       assert.equal(list[0].turn, 1);
       assert.equal(list[0].messageId, assistantMsg1.id);
-      assert.equal(list[0].changed, true);
       assert.equal(list[0].isLatestTurn, false);
       assert.equal(list[0].isCurrentCode, false);
       assert.equal(list[0].canRollback, true);
@@ -164,7 +163,6 @@ test('TurnRollbackService uses unified restore-to-after-turn-N semantics with bi
       // Turn 2: historical turn (same tree as Turn 1), differs from Turn 3 -> both enabled
       assert.equal(list[1].turn, 2);
       assert.equal(list[1].messageId, assistantMsg2.id);
-      assert.equal(list[1].changed, false);
       assert.equal(list[1].isLatestTurn, false);
       assert.equal(list[1].isCurrentCode, false);
       assert.equal(list[1].canRollback, true);
@@ -175,7 +173,6 @@ test('TurnRollbackService uses unified restore-to-after-turn-N semantics with bi
       // Turn 3: latest turn & current code -> hidden (both false)
       assert.equal(list[2].turn, 3);
       assert.equal(list[2].messageId, assistantMsg3.id);
-      assert.equal(list[2].changed, true);
       assert.equal(list[2].isLatestTurn, true);
       assert.equal(list[2].isCurrentCode, true);
       assert.equal(list[2].canRollback, false);
@@ -239,7 +236,7 @@ test('TurnRollbackService synchronizes pre-turn capture via agent/pre-step water
     await ctx.plugin(SessionStore).await();
     await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: workspaceDir }).await();
-    await ctx.plugin(TurnRollbackService, { enabled: true, pinGitRefs: false, storageDir }).await();
+    await ctx.plugin(TurnRollbackService, { enabled: true, storageDir }).await();
     try {
       const sessionId = SessionId('rollback-prestep-1');
       const session = ctx.sessions.create(sessionId, { meta: { cwd: workspaceDir } });
@@ -297,12 +294,104 @@ test('TurnRollbackService synchronizes pre-turn capture via agent/pre-step water
 
       const checkpoints = await ctx.turnRollback.listCheckpoints(sessionId);
       assert.equal(checkpoints.length, 2);
-      assert.equal(checkpoints[0].changed, true);
       assert.equal(checkpoints[0].canRollback, true);
       assert.equal(checkpoints[1].canRollback, false);
 
+      // Verify turn 1 recorded initial `before` baseline while turn 2 skipped redundant `before`
+      const rawEntries = readSessionCheckpoints(session);
+      assert.ok(rawEntries[0].before, 'turn 1 should retain initial before baseline');
+      assert.equal(rawEntries[1].before, undefined, 'intermediate turn should skip before snapshot');
+
       await ctx.turnRollback.rollbackTurn(sessionId, 1);
       assert.equal(readFileSync(join(workspaceDir, 'note.txt'), 'utf8'), 'after-turn-1\n');
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('TurnRollbackService preserves boundary checkpoint and disk baseline across forked sessions', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-turn-rollback-fork-'));
+  const workspaceDir = join(root, 'workspace');
+  const storageDir = join(root, 'shadow-storage');
+  try {
+    mkdirSync(workspaceDir, { recursive: true });
+    writeFileSync(join(workspaceDir, 'counter.txt'), 'v0\n');
+
+    const ctx = new Context();
+    await ctx.plugin(SessionStore).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
+    await ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: workspaceDir }).await();
+    await ctx.plugin(TurnRollbackService, { enabled: true, storageDir }).await();
+    try {
+      const parentId = SessionId('fork-parent-1');
+      const parent = ctx.sessions.create(parentId, { meta: { cwd: workspaceDir } });
+
+      // Turn 1: v0 -> v1
+      parent.append('turn/start', { turn: 1 });
+      await ctx.turnRollback.waitForSession(parentId);
+      writeFileSync(join(workspaceDir, 'counter.txt'), 'v1\n');
+      const turn1End = parent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+      await ctx.turnRollback.waitForSession(parentId);
+
+      // Turn 2: v1 -> v2
+      parent.append('turn/start', { turn: 2 });
+      writeFileSync(join(workspaceDir, 'counter.txt'), 'v2\n');
+      const turn2End = parent.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+      await ctx.turnRollback.waitForSession(parentId);
+
+      // Turn 3: v2 -> v3
+      parent.append('turn/start', { turn: 3 });
+      writeFileSync(join(workspaceDir, 'counter.txt'), 'v3\n');
+      parent.append('turn/end', { turn: 3, reason: { kind: 'completed' } });
+      await ctx.turnRollback.waitForSession(parentId);
+
+      // Case A: "Restore conversation only" at Turn 2 (disk stays at v3).
+      // Fork slices at turn2End.seq, which cuts off parent's turn-2 `after` record!
+      // The child session must still be able to roll back to Turn 1 (v1) cleanly
+      // against live disk (v3) without hitting drift guard.
+      const childConvOnlyId = SessionId('fork-child-conv-only');
+      const childConvOnly = ctx.sessions.fork(parentId, turn2End.seq, childConvOnlyId);
+      const childConvOnlyList = await ctx.turnRollback.listCheckpoints(childConvOnlyId);
+      assert.equal(childConvOnlyList.length, 2);
+      assert.equal(childConvOnlyList[0].turn, 1);
+      assert.equal(childConvOnlyList[0].canRollback, true);
+      assert.equal(childConvOnlyList[1].turn, 2);
+      assert.equal(childConvOnlyList[1].isLatestTurn, true);
+      assert.equal(childConvOnlyList[1].isCurrentCode, true);
+      assert.equal(childConvOnlyList[1].canRollback, false);
+
+      // Rolling back to Turn 1 inside the forked child must succeed cleanly
+      await ctx.turnRollback.rollbackTurn(childConvOnlyId, 1);
+      assert.equal(readFileSync(join(workspaceDir, 'counter.txt'), 'utf8'), 'v1\n');
+
+      // And switching back to Turn 2 in the child restores v3 (disk at fork time)
+      await ctx.turnRollback.rollbackTurn(childConvOnlyId, 2);
+      assert.equal(readFileSync(join(workspaceDir, 'counter.txt'), 'utf8'), 'v3\n');
+      assert.ok(readSessionCheckpoints(childConvOnly)[1].after);
+
+      // Case B: "Restore conversation & code" at Turn 1 (disk restored to v1 first, then fork at turn1End.seq).
+      // Then Turn 2 runs on the child (v1 -> v1-alt), and rolling back to Turn 1 restores v1!
+      await ctx.turnRollback.rollbackTurn(parentId, 1);
+      assert.equal(readFileSync(join(workspaceDir, 'counter.txt'), 'utf8'), 'v1\n');
+      const childBothId = SessionId('fork-child-both');
+      const childBoth = ctx.sessions.fork(parentId, turn1End.seq, childBothId);
+      await ctx.turnRollback.waitForSession(childBothId);
+
+      childBoth.append('turn/start', { turn: 2 });
+      writeFileSync(join(workspaceDir, 'counter.txt'), 'v1-alt\n');
+      childBoth.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+      await ctx.turnRollback.waitForSession(childBothId);
+
+      const childBothList = await ctx.turnRollback.listCheckpoints(childBothId);
+      assert.equal(childBothList.length, 2);
+      assert.equal(childBothList[0].turn, 1);
+      assert.equal(childBothList[0].canRollback, true);
+
+      await ctx.turnRollback.rollbackTurn(childBothId, 1);
+      assert.equal(readFileSync(join(workspaceDir, 'counter.txt'), 'utf8'), 'v1\n');
     } finally {
       await ctx.fiber.dispose();
     }

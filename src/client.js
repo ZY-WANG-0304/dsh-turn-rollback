@@ -157,7 +157,7 @@ window.__ModuleLoader__.load({
 
     // Shared per-session checkpoints store so all mounted assistant-action buttons
     // stay synchronized when new turns complete or when any turn restores code.
-    /** @type {Map<string, { checkpoints: any[], listeners: Set<(checkpoints: any[]) => void>, inFlight: Promise<any[]> | null, timers: Set<any> }>} */
+    /** @type {Map<string, { checkpoints: any[], listeners: Set<(checkpoints: any[]) => void>, inFlight: Promise<any[]> | null, timers: Map<number, any> }>} */
     const sessionCheckpointStores = new Map();
 
     function getSessionStore(sessionId) {
@@ -167,7 +167,7 @@ window.__ModuleLoader__.load({
           checkpoints: [],
           listeners: new Set(),
           inFlight: null,
-          timers: new Set(),
+          timers: new Map(),
         };
         sessionCheckpointStores.set(sessionId, store);
       }
@@ -208,12 +208,13 @@ window.__ModuleLoader__.load({
       if (!sessionId) return;
       const store = getSessionStore(sessionId);
       for (const delay of delays) {
+        if (store.timers.has(delay)) continue;
         const timer = setTimeout(() => {
-          store.timers.delete(timer);
+          store.timers.delete(delay);
           if (store.listeners.size === 0) return;
-          void refreshSessionCheckpoints(sessionId, { force: delay > 0 });
+          void refreshSessionCheckpoints(sessionId);
         }, delay);
-        store.timers.add(timer);
+        store.timers.set(delay, timer);
       }
     }
 
@@ -227,7 +228,7 @@ window.__ModuleLoader__.load({
       return () => {
         store.listeners.delete(listener);
         if (store.listeners.size === 0) {
-          for (const timer of store.timers) clearTimeout(timer);
+          for (const timer of store.timers.values()) clearTimeout(timer);
           store.timers.clear();
           sessionCheckpointStores.delete(sessionId);
         }
@@ -239,16 +240,7 @@ window.__ModuleLoader__.load({
       const messageId = props.messageId;
       const forkAndOpen = props.forkAndOpen;
       const canForkApi = Boolean(props.canForkApi);
-      const translate =
-        typeof props.t === 'function'
-          ? props.t
-          : (key, params) => {
-              const template = DICTIONARIES.en[key] || key;
-              if (!params) return template;
-              return template.replace(/\{(\w+)\}/g, (match, name) =>
-                name in params ? String(params[name]) : match,
-              );
-            };
+      const translate = props.t;
       const [checkpoint, setCheckpoint] = React.useState(null);
       const [open, setOpen] = React.useState(false);
       const [confirmAction, setConfirmAction] = React.useState(null);
@@ -271,19 +263,33 @@ window.__ModuleLoader__.load({
       }, [state.statusKey]);
 
       React.useEffect(() => {
+        if (!state.error) return undefined;
+        const timer = setTimeout(() => {
+          setState((prev) => (prev.error ? { ...prev, error: '' } : prev));
+        }, 6000);
+        return () => clearTimeout(timer);
+      }, [state.error]);
+
+      React.useEffect(() => {
         if (!sessionId || !messageId) {
           setCheckpoint(null);
+          setState((prev) => (prev.error || prev.statusKey ? { ...prev, statusKey: '', error: '' } : prev));
           return undefined;
         }
         const unsubscribe = subscribeSessionCheckpoints(sessionId, (checkpoints) => {
           const match = checkpoints.find((entry) => entry.messageId === messageId) || null;
           setCheckpoint(match);
           if (match) {
-            setState((prev) =>
-              prev.statusKey && (match.canRollback || !match.isCurrentCode)
-                ? { ...prev, statusKey: '' }
-                : prev,
-            );
+            setState((prev) => {
+              const clearStatus = Boolean(prev.statusKey && (match.canRollback || !match.isCurrentCode));
+              const clearError = Boolean(prev.error && !match.canRollback);
+              if (!clearStatus && !clearError) return prev;
+              return {
+                ...prev,
+                statusKey: clearStatus ? '' : prev.statusKey,
+                error: clearError ? '' : prev.error,
+              };
+            });
           }
         });
         // Whenever a new assistant message mounts (e.g. a new turn completes),
@@ -292,10 +298,8 @@ window.__ModuleLoader__.load({
         return unsubscribe;
       }, [sessionId, messageId]);
 
-      const isLatestTurn = Boolean(checkpoint?.isLatestTurn);
       const canRollbackCode = Boolean(checkpoint?.canRollback);
       const canRewindConversation =
-        !isLatestTurn &&
         Boolean(checkpoint?.canRewindConversation) &&
         typeof checkpoint?.rewindAtSeq === 'number' &&
         canForkApi;
@@ -311,8 +315,10 @@ window.__ModuleLoader__.load({
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ sessionId, turn: turnNumber }),
         });
-        const payload = await response.json();
-        if (!response.ok) throw new Error(payload?.error || translate('error.failed'));
+        const payload = await response.json().catch(() => null);
+        if (!response.ok) {
+          throw new Error(payload?.error || response.statusText || translate('error.failed'));
+        }
         await refreshSessionCheckpoints(sessionId, { force: true });
       };
 
@@ -401,7 +407,7 @@ window.__ModuleLoader__.load({
         });
       }
 
-      if (!isLatestTurn && canRewindConversation && !canRollbackCode && turnNumber) {
+      if (canRewindConversation && !canRollbackCode && turnNumber) {
         menuItems.push({ type: 'separator', id: 'turn-code-synced-sep' });
         menuItems.push({
           type: 'label',
@@ -424,6 +430,9 @@ window.__ModuleLoader__.load({
               disabled: state.loading,
               onClick: () => {
                 if (state.loading) return;
+                if (state.error) {
+                  setState((prev) => (prev.error ? { ...prev, error: '' } : prev));
+                }
                 if (Menu) {
                   setOpen(!open);
                 } else if (canRollbackCode) {

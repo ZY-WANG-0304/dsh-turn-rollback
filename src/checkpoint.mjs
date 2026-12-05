@@ -8,11 +8,14 @@
  *     never have their `.git` directory or `refs/` mutated.
  *   - Ignored files (from `.gitignore` and default heavy/VCS exclusions like
  *     `.git/`, `node_modules/`, `.DS_Store`) are never captured or deleted on rollback.
+ *   - Nested Git repositories / submodules are skipped cleanly (including newly
+ *     initialized nested repos with no commits yet) so edits inside submodules
+ *     never crash or pollute parent workspace snapshots.
  *   - Rollback applies a surgical binary patch computed from the Shadow Git tree
  *     diff (`latest.tree -> target.tree`), guarded against out-of-band external edits.
  */
 
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
@@ -21,6 +24,9 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
+
+/** @type {Map<string, Promise<void>>} */
+const shadowRepoInitPromises = new Map();
 
 const SHADOW_EXCLUDE_CONTENT = [
   '# Managed by dsh-turn-rollback Shadow Git',
@@ -52,13 +58,6 @@ async function canonicalCwd(cwd) {
   }
 }
 
-function normalizeOptions(refOrOptions) {
-  if (typeof refOrOptions === 'string') {
-    return { ref: refOrOptions };
-  }
-  return refOrOptions && typeof refOrOptions === 'object' ? refOrOptions : {};
-}
-
 function runGit(cwd, args, extraEnv) {
   return execFileAsync('git', args, {
     cwd,
@@ -75,6 +74,41 @@ function runShadowGit(shadowDir, workTree, args, indexFile) {
     [`--git-dir=${shadowDir}`, `--work-tree=${workTree}`, ...args],
     env,
   );
+}
+
+function runShadowGitWithStdin(shadowDir, workTree, args, input, indexFile) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(
+      'git',
+      [`--git-dir=${shadowDir}`, `--work-tree=${workTree}`, ...args],
+      {
+        cwd: workTree,
+        env: indexFile ? { ...process.env, GIT_INDEX_FILE: indexFile } : process.env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      },
+    );
+    const stderrChunks = [];
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      rejectPromise(new Error(`git ${args[0] || ''} timed out`));
+    }, 60000);
+    child.stderr.on('data', (chunk) => stderrChunks.push(chunk));
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      rejectPromise(error);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) {
+        resolvePromise();
+      } else {
+        const message = Buffer.concat(stderrChunks).toString('utf8').trim();
+        rejectPromise(new Error(message || `git ${args[0] || ''} exited with code ${code}`));
+      }
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(input);
+  });
 }
 
 /**
@@ -114,20 +148,72 @@ export async function ensureShadowRepo(cwd, storageDir) {
   const hash = createHash('sha256').update(canonical).digest('hex').slice(0, 32);
   const baseDir = resolve(storageDir || resolveDefaultStorageDir());
   const shadowDir = join(baseDir, 'shadow-repos', hash);
-  await mkdir(shadowDir, { recursive: true });
-  if (!existsSync(join(shadowDir, 'HEAD'))) {
-    await execFileAsync('git', ['init', '--bare', shadowDir], {
-      timeout: 30000,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    await runGit(canonical, [`--git-dir=${shadowDir}`, 'config', 'core.autocrlf', 'false']).catch(() => {});
-    await runGit(canonical, [`--git-dir=${shadowDir}`, 'config', 'core.quotepath', 'false']).catch(() => {});
-    await runGit(canonical, [`--git-dir=${shadowDir}`, 'config', 'gc.auto', '0']).catch(() => {});
+
+  const inFlight = shadowRepoInitPromises.get(shadowDir);
+  if (inFlight) {
+    await inFlight;
+    return { shadowDir, workTree: canonical };
   }
-  const infoDir = join(shadowDir, 'info');
-  await mkdir(infoDir, { recursive: true });
-  await writeFile(join(infoDir, 'exclude'), SHADOW_EXCLUDE_CONTENT, 'utf8');
+
+  const initPromise = (async () => {
+    await mkdir(shadowDir, { recursive: true });
+    if (!existsSync(join(shadowDir, 'HEAD'))) {
+      await execFileAsync('git', ['init', '--bare', shadowDir], {
+        timeout: 30000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      await runGit(canonical, [`--git-dir=${shadowDir}`, 'config', 'core.autocrlf', 'false']).catch(() => {});
+      await runGit(canonical, [`--git-dir=${shadowDir}`, 'config', 'core.quotepath', 'false']).catch(() => {});
+      await runGit(canonical, [`--git-dir=${shadowDir}`, 'config', 'gc.auto', '0']).catch(() => {});
+    }
+    const infoDir = join(shadowDir, 'info');
+    await mkdir(infoDir, { recursive: true });
+    await writeFile(join(infoDir, 'exclude'), SHADOW_EXCLUDE_CONTENT, 'utf8');
+  })().finally(() => {
+    if (shadowRepoInitPromises.get(shadowDir) === initPromise) {
+      shadowRepoInitPromises.delete(shadowDir);
+    }
+  });
+  shadowRepoInitPromises.set(shadowDir, initPromise);
+  await initPromise;
   return { shadowDir, workTree: canonical };
+}
+
+/**
+ * Write the current non-ignored workspace files into a Shadow Git tree object
+ * using a disposable index. Nested Git repositories / submodules (reported with
+ * trailing `/` by `git ls-files --others`) are skipped so uncommitted nested
+ * repos never fail snapshotting.
+ * @param {string} shadowDir
+ * @param {string} workTree
+ */
+async function writeWorkingTree(shadowDir, workTree) {
+  const tempDir = await mkdtemp(join(tmpdir(), 'dsh-turn-index-'));
+  const tempIndex = join(tempDir, 'index');
+  try {
+    const { stdout } = await runShadowGit(
+      shadowDir,
+      workTree,
+      ['ls-files', '--others', '--exclude-standard', '-z'],
+      tempIndex,
+    );
+    const filePaths = stdout
+      .split('\0')
+      .filter((entry) => entry.length > 0 && !entry.endsWith('/'));
+    if (filePaths.length > 0) {
+      const payload = `${filePaths.join('\0')}\0`;
+      await runShadowGitWithStdin(
+        shadowDir,
+        workTree,
+        ['update-index', '--add', '-z', '--stdin'],
+        payload,
+        tempIndex,
+      );
+    }
+    return (await runShadowGit(shadowDir, workTree, ['write-tree'], tempIndex)).stdout.trim();
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
 }
 
 async function readRealGitMetadata(workTree) {
@@ -147,31 +233,22 @@ async function readRealGitMetadata(workTree) {
  * Capture a Shadow Git snapshot of the workspace working tree without mutating
  * the workspace's own `.git` directory or staging index.
  * @param {string} cwd
- * @param {string | { ref?: string; storageDir?: string }} [refOrOptions]
+ * @param {{ storageDir?: string }} [options]
  */
-export async function captureSnapshot(cwd, refOrOptions) {
-  const options = normalizeOptions(refOrOptions);
+export async function captureSnapshot(cwd, options = {}) {
   const { shadowDir, workTree } = await ensureShadowRepo(cwd, options.storageDir);
-  const tempDir = await mkdtemp(join(tmpdir(), 'dsh-turn-index-'));
-  const tempIndex = join(tempDir, 'index');
-  try {
-    await runShadowGit(shadowDir, workTree, ['add', '-A', '--', '.'], tempIndex);
-    const tree = (await runShadowGit(shadowDir, workTree, ['write-tree'], tempIndex)).stdout.trim();
-    if (options.ref) {
-      await runShadowGit(shadowDir, workTree, ['update-ref', options.ref, tree]);
-    }
-    const gitMeta = await readRealGitMetadata(workTree);
-    return {
-      engine: 'shadow-git',
-      tree,
-      shadowDir,
-      head: gitMeta.head,
-      branch: gitMeta.branch,
-      isGit: gitMeta.isGit,
-    };
-  } finally {
-    await rm(tempDir, { recursive: true, force: true });
-  }
+  const [tree, gitMeta] = await Promise.all([
+    writeWorkingTree(shadowDir, workTree),
+    readRealGitMetadata(workTree),
+  ]);
+  return {
+    engine: 'shadow-git',
+    tree,
+    shadowDir,
+    head: gitMeta.head,
+    branch: gitMeta.branch,
+    isGit: gitMeta.isGit,
+  };
 }
 
 export function sameSnapshot(first, second) {
@@ -198,29 +275,23 @@ export async function restoreSnapshot(cwd, latest, target, options = {}) {
     target?.shadowDir ||
     (await ensureShadowRepo(workTree, options.storageDir)).shadowDir;
 
-  const current = await captureSnapshot(workTree, {
-    storageDir: options.storageDir,
-  });
-
-  // If an explicit storageDir was not passed but snapshots recorded a custom shadowDir,
-  // ensure current snapshot is read against the same shadow repo when comparing trees.
-  let currentCompared = current;
-  if (current.shadowDir !== shadowDir) {
-    const tempDir = await mkdtemp(join(tmpdir(), 'dsh-turn-index-'));
-    const tempIndex = join(tempDir, 'index');
-    try {
-      await runShadowGit(shadowDir, workTree, ['add', '-A', '--', '.'], tempIndex);
-      const tree = (await runShadowGit(shadowDir, workTree, ['write-tree'], tempIndex)).stdout.trim();
-      currentCompared = { ...current, tree, shadowDir };
-    } finally {
-      await rm(tempDir, { recursive: true, force: true });
-    }
-  }
+  const [currentTree, gitMeta] = await Promise.all([
+    writeWorkingTree(shadowDir, workTree),
+    readRealGitMetadata(workTree),
+  ]);
+  const current = {
+    engine: 'shadow-git',
+    tree: currentTree,
+    shadowDir,
+    head: gitMeta.head,
+    branch: gitMeta.branch,
+    isGit: gitMeta.isGit,
+  };
 
   if ((latest.branch ?? '') !== (target.branch ?? '') || (latest.head ?? '') !== (target.head ?? '')) {
     throw new Error('Git branch or HEAD changed between turns; rollback aborted.');
   }
-  if (!sameSnapshot(currentCompared, latest)) {
+  if (!sameSnapshot(current, latest)) {
     throw new Error('Workspace or Git HEAD changed externally since the last turn; rollback aborted.');
   }
   if (latest.tree === target.tree) return;

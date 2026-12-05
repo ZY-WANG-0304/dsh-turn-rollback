@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   captureSnapshot,
+  ensureShadowRepo,
   isGitWorktree,
   isSnapshotableDirectory,
   restoreSnapshot,
@@ -91,15 +92,9 @@ test('shadow git checkpoint handles git repos with dirty nested submodules witho
     // Make the submodule dirty before the turn starts
     writeFileSync(join(superRepo, 'sub', 'dirty.txt'), 'uncommitted inside submodule\n');
 
-    const before = await captureSnapshot(superRepo, {
-      storageDir,
-      ref: 'refs/dsh-turn-rollback/submod-test/turn-1-before',
-    });
+    const before = await captureSnapshot(superRepo, { storageDir });
     writeFileSync(join(superRepo, 'root.txt'), 'root-v2\n');
-    const after = await captureSnapshot(superRepo, {
-      storageDir,
-      ref: 'refs/dsh-turn-rollback/submod-test/turn-1-after',
-    });
+    const after = await captureSnapshot(superRepo, { storageDir });
     assert.equal(sameSnapshot(before, after), false);
 
     // Target repo .git must NOT be polluted with refs/dsh-turn-rollback
@@ -109,17 +104,55 @@ test('shadow git checkpoint handles git repos with dirty nested submodules witho
     });
     assert.equal(pollutedRefs.trim(), '');
 
-    // Shadow repo MUST contain the pinned refs
-    const shadowRefs = execFileSync('git', [`--git-dir=${before.shadowDir}`, 'for-each-ref', 'refs/dsh-turn-rollback'], {
-      encoding: 'utf8',
-    });
-    assert.match(shadowRefs, /turn-1-before/);
-    assert.match(shadowRefs, /turn-1-after/);
-
     // Rollback succeeds despite dirty submodule and restores root.txt
     await restoreSnapshot(superRepo, after, before, { storageDir });
     assert.equal(readFileSync(join(superRepo, 'root.txt'), 'utf8'), 'root-v1\n');
     assert.equal(readFileSync(join(superRepo, 'sub', 'dirty.txt'), 'utf8'), 'uncommitted inside submodule\n');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('shadow git checkpoint skips newly initialized empty nested git repos without failing', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-turn-rollback-empty-nested-'));
+  const workDir = join(root, 'workspace');
+  const nestedDir = join(workDir, 'scratch-repo');
+  const storageDir = join(root, 'shadow-store');
+  try {
+    mkdirSync(nestedDir, { recursive: true });
+    execFileSync('git', ['init'], { cwd: nestedDir });
+    writeFileSync(join(nestedDir, 'uncommitted.txt'), 'nested-draft\n');
+    writeFileSync(join(workDir, 'app.txt'), 'v1\n');
+
+    const snap1 = await captureSnapshot(workDir, { storageDir });
+    writeFileSync(join(workDir, 'app.txt'), 'v2\n');
+    const snap2 = await captureSnapshot(workDir, { storageDir });
+    assert.equal(sameSnapshot(snap1, snap2), false);
+
+    await restoreSnapshot(workDir, snap2, snap1, { storageDir });
+    assert.equal(readFileSync(join(workDir, 'app.txt'), 'utf8'), 'v1\n');
+    assert.equal(readFileSync(join(nestedDir, 'uncommitted.txt'), 'utf8'), 'nested-draft\n');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('concurrent ensureShadowRepo and captureSnapshot calls share initialization safely', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-turn-rollback-concurrent-'));
+  const workDir = join(root, 'workspace');
+  const storageDir = join(root, 'shadow-store');
+  try {
+    mkdirSync(workDir, { recursive: true });
+    writeFileSync(join(workDir, 'a.txt'), 'hello\n');
+
+    const results = await Promise.all([
+      ensureShadowRepo(workDir, storageDir),
+      ensureShadowRepo(workDir, storageDir),
+      captureSnapshot(workDir, { storageDir }),
+      captureSnapshot(workDir, { storageDir }),
+    ]);
+    assert.equal(results[0].shadowDir, results[1].shadowDir);
+    assert.equal(sameSnapshot(results[2], results[3]), true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

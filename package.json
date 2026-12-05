@@ -2,7 +2,7 @@
   "name": "dsh-turn-rollback",
   "version": "0.1.0-alpha.1",
   "type": "module",
-  "description": "Per-turn Git working-tree and index checkpointing with safe guarded rollback in DeepSeek Harness (DSH)",
+  "description": "Per-turn Shadow Git checkpointing and conversation/code rewind menu for DeepSeek Harness (DSH)",
   "license": "MIT",
   "author": "ZY-WANG-0304 <ziyang01.wang@xg.auto>",
   "repository": {
