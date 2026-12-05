@@ -55,7 +55,11 @@ function extractUserPromptText(message) {
  * Unified anchor semantics (consistent across turn 1, middle turns, and latest turn):
  *   - Turn N represents the state immediately AFTER turn N completed:
  *     - Workspace code target: `turn[N].after`.
- *     - Conversation fork boundary (`rewindAtSeq`): turn N's own `turn/end` `seq`.
+ *     - Conversation fork boundary (`rewindAtSeq`): turn N's post-turn `after`
+ *       checkpoint `seq` when recorded immediately after `turn/end` before any
+ *       subsequent non-checkpoint event (so forked child sessions inherit the exact
+ *       `turn[N].after` snapshot without leaking later events), falling back to
+ *       turn N's `turn/end` `seq`.
  *   - `currentBaseline` is the snapshot of the latest chronological checkpoint
  *     record whose `phase` is `'after'` or `'restored'`.
  *   - `isLatestTurn` is true iff `turn === maxCompletedTurn`.
@@ -69,17 +73,24 @@ export function readSessionCheckpointsState(session) {
   const byTurn = new Map();
   const closingMessageIdByTurn = new Map();
   const turnEndSeqByTurn = new Map();
+  const turnAfterSeqByTurn = new Map();
+  const postEndCutoffSeqByTurn = new Map();
   const seenTurns = new Set();
   /** @type {Array<{ seq: number; prompt: string | null }>} */
   const realUserMessages = [];
   let currentBaseline = null;
   let maxCompletedTurn = null;
+  let pendingAfterTurn = null;
 
   for (const event of session.snapshotEvents()) {
     if (event.type === 'turn/start') {
       const turn = event.data?.turn;
       if (typeof turn === 'number') {
         seenTurns.add(turn);
+      }
+      if (pendingAfterTurn !== null && typeof event.seq === 'number') {
+        postEndCutoffSeqByTurn.set(pendingAfterTurn, event.seq);
+        pendingAfterTurn = null;
       }
       continue;
     }
@@ -89,6 +100,7 @@ export function readSessionCheckpointsState(session) {
         seenTurns.add(turn);
         if (typeof event.seq === 'number') {
           turnEndSeqByTurn.set(turn, event.seq);
+          pendingAfterTurn = turn;
           if (maxCompletedTurn === null || turn > maxCompletedTurn) {
             maxCompletedTurn = turn;
           }
@@ -96,7 +108,14 @@ export function readSessionCheckpointsState(session) {
       }
       continue;
     }
+    if (event.type === 'session/end-seed') {
+      continue;
+    }
     if (event.type === 'user/message') {
+      if (pendingAfterTurn !== null && typeof event.seq === 'number') {
+        postEndCutoffSeqByTurn.set(pendingAfterTurn, event.seq);
+        pendingAfterTurn = null;
+      }
       const message = event.data;
       if (message?.source?.kind === 'user' && typeof event.seq === 'number') {
         realUserMessages.push({
@@ -107,6 +126,10 @@ export function readSessionCheckpointsState(session) {
       continue;
     }
     if (event.type === 'assistant/message') {
+      if (pendingAfterTurn !== null && typeof event.seq === 'number') {
+        postEndCutoffSeqByTurn.set(pendingAfterTurn, event.seq);
+        pendingAfterTurn = null;
+      }
       const turn = event.data?.turn;
       const message = event.data?.message;
       if (typeof turn === 'number' && typeof message?.id === 'string' && hasNonEmptyTextBlock(message)) {
@@ -116,7 +139,13 @@ export function readSessionCheckpointsState(session) {
       continue;
     }
     const record = pluginRecordOf(event);
-    if (!record || record.type !== CHECKPOINT_RECORD_TYPE) continue;
+    if (!record || record.type !== CHECKPOINT_RECORD_TYPE) {
+      if (pendingAfterTurn !== null && typeof event.seq === 'number') {
+        postEndCutoffSeqByTurn.set(pendingAfterTurn, event.seq);
+        pendingAfterTurn = null;
+      }
+      continue;
+    }
     const data = record.data;
     if (!data || typeof data !== 'object' || typeof data.turn !== 'number') continue;
     if (data.phase === 'before' || data.phase === 'after' || data.phase === 'restored') {
@@ -126,6 +155,20 @@ export function readSessionCheckpointsState(session) {
         entry[data.phase] = data.snapshot;
         if (data.cwd) entry.cwd = data.cwd;
         byTurn.set(data.turn, entry);
+        if (data.phase === 'after' && typeof event.seq === 'number') {
+          const turnEndSeq = turnEndSeqByTurn.get(data.turn);
+          const cutoffSeq = postEndCutoffSeqByTurn.get(data.turn);
+          if (
+            typeof turnEndSeq === 'number' &&
+            event.seq > turnEndSeq &&
+            (cutoffSeq === undefined || event.seq < cutoffSeq)
+          ) {
+            turnAfterSeqByTurn.set(data.turn, event.seq);
+            if (pendingAfterTurn === data.turn) {
+              pendingAfterTurn = null;
+            }
+          }
+        }
       }
       if ((data.phase === 'after' || data.phase === 'restored') && data.snapshot) {
         currentBaseline = data.snapshot;
@@ -149,7 +192,13 @@ export function readSessionCheckpointsState(session) {
   for (const turn of sortedTurns) {
     const existing = byTurn.get(turn) || { turn };
     const turnEndSeq = turnEndSeqByTurn.get(turn) ?? null;
-    const rewindAtSeq = typeof turnEndSeq === 'number' ? turnEndSeq : null;
+    const turnAfterSeq = turnAfterSeqByTurn.get(turn) ?? null;
+    const rewindAtSeq =
+      typeof turnAfterSeq === 'number'
+        ? turnAfterSeq
+        : typeof turnEndSeq === 'number'
+          ? turnEndSeq
+          : null;
     const messageId = closingMessageIdByTurn.get(turn) ?? null;
     const isLatestTurn = maxCompletedTurn !== null && turn === maxCompletedTurn;
     const isCurrentCode = Boolean(

@@ -75,7 +75,11 @@ test('TurnRollbackService uses unified restore-to-after-turn-N semantics with bi
       assert.equal(listAfterTurn1[0].isCurrentCode, true);
       assert.equal(listAfterTurn1[0].canRollback, false);
       assert.equal(listAfterTurn1[0].canRewindConversation, false);
-      assert.equal(listAfterTurn1[0].rewindAtSeq, turn1End.seq);
+      const turn1AfterEvent = session.snapshotEvents().findLast(
+        (ev) => ev.type === CHECKPOINT_RECORD_TYPE && ev.data?.turn === 1 && ev.data?.phase === 'after',
+      );
+      assert.equal(listAfterTurn1[0].rewindAtSeq, turn1AfterEvent.seq);
+      assert.ok(listAfterTurn1[0].rewindAtSeq > turn1End.seq);
       assert.equal(listAfterTurn1[0].nextUserPrompt, null);
 
       // Turn 2: conversation-only (NO code changes)
@@ -108,13 +112,17 @@ test('TurnRollbackService uses unified restore-to-after-turn-N semantics with bi
       assert.equal(listAfterTurn2[0].isCurrentCode, true);
       assert.equal(listAfterTurn2[0].canRollback, false);
       assert.equal(listAfterTurn2[0].canRewindConversation, true);
-      assert.equal(listAfterTurn2[0].rewindAtSeq, turn1End.seq);
+      assert.equal(listAfterTurn2[0].rewindAtSeq, turn1AfterEvent.seq);
       assert.equal(listAfterTurn2[0].nextUserPrompt, 'Explain what changed');
       assert.equal(listAfterTurn2[1].isLatestTurn, true);
       assert.equal(listAfterTurn2[1].isCurrentCode, true);
       assert.equal(listAfterTurn2[1].canRollback, false);
       assert.equal(listAfterTurn2[1].canRewindConversation, false);
-      assert.equal(listAfterTurn2[1].rewindAtSeq, turn2End.seq);
+      const turn2AfterEvent = session.snapshotEvents().findLast(
+        (ev) => ev.type === CHECKPOINT_RECORD_TYPE && ev.data?.turn === 2 && ev.data?.phase === 'after',
+      );
+      assert.equal(listAfterTurn2[1].rewindAtSeq, turn2AfterEvent.seq);
+      assert.ok(listAfterTurn2[1].rewindAtSeq > turn2End.seq);
       assert.equal(listAfterTurn2[1].nextUserPrompt, null);
 
       // Turn 3: modifies app.js -> v = 3 AND adds extra.js
@@ -147,6 +155,9 @@ test('TurnRollbackService uses unified restore-to-after-turn-N semantics with bi
       });
       assert.equal(userRepoRefs.trim(), '');
 
+      const turn3AfterEvent = session.snapshotEvents().findLast(
+        (ev) => ev.type === CHECKPOINT_RECORD_TYPE && ev.data?.turn === 3 && ev.data?.phase === 'after',
+      );
       const list = await ctx.turnRollback.listCheckpoints(sessionId);
       assert.equal(list.length, 3);
 
@@ -157,7 +168,7 @@ test('TurnRollbackService uses unified restore-to-after-turn-N semantics with bi
       assert.equal(list[0].isCurrentCode, false);
       assert.equal(list[0].canRollback, true);
       assert.equal(list[0].canRewindConversation, true);
-      assert.equal(list[0].rewindAtSeq, turn1End.seq);
+      assert.equal(list[0].rewindAtSeq, turn1AfterEvent.seq);
       assert.equal(list[0].nextUserPrompt, 'Explain what changed');
 
       // Turn 2: historical turn (same tree as Turn 1), differs from Turn 3 -> both enabled
@@ -167,7 +178,7 @@ test('TurnRollbackService uses unified restore-to-after-turn-N semantics with bi
       assert.equal(list[1].isCurrentCode, false);
       assert.equal(list[1].canRollback, true);
       assert.equal(list[1].canRewindConversation, true);
-      assert.equal(list[1].rewindAtSeq, turn2End.seq);
+      assert.equal(list[1].rewindAtSeq, turn2AfterEvent.seq);
       assert.equal(list[1].nextUserPrompt, 'Bump v to 3');
 
       // Turn 3: latest turn & current code -> hidden (both false)
@@ -177,7 +188,8 @@ test('TurnRollbackService uses unified restore-to-after-turn-N semantics with bi
       assert.equal(list[2].isCurrentCode, true);
       assert.equal(list[2].canRollback, false);
       assert.equal(list[2].canRewindConversation, false);
-      assert.equal(list[2].rewindAtSeq, turn3End.seq);
+      assert.equal(list[2].rewindAtSeq, turn3AfterEvent.seq);
+      assert.ok(list[2].rewindAtSeq > turn3End.seq);
       assert.equal(list[2].nextUserPrompt, null);
 
       // Bidirectional code restore #1: Turn 3 -> Turn 1 (disk reverts to end of Turn 1: v = 2, extra.js removed)
@@ -348,49 +360,75 @@ test('TurnRollbackService preserves boundary checkpoint and disk baseline across
       parent.append('turn/end', { turn: 3, reason: { kind: 'completed' } });
       await ctx.turnRollback.waitForSession(parentId);
 
+      const parentList = await ctx.turnRollback.listCheckpoints(parentId);
+      const parentEntries = readSessionCheckpoints(parent);
+      const turn1RewindSeq = parentList[0].rewindAtSeq;
+      const turn2RewindSeq = parentList[1].rewindAtSeq;
+      assert.ok(turn1RewindSeq > turn1End.seq, 'Turn 1 rewindAtSeq should include its after checkpoint');
+      assert.ok(turn2RewindSeq > turn2End.seq, 'Turn 2 rewindAtSeq should include its after checkpoint');
+
       // Case A: "Restore conversation only" at Turn 2 (disk stays at v3).
-      // Fork slices at turn2End.seq, which cuts off parent's turn-2 `after` record!
-      // The child session must still be able to roll back to Turn 1 (v1) cleanly
-      // against live disk (v3) without hitting drift guard.
+      // Forking at Turn 2's `rewindAtSeq` preserves Turn 2's TRUE `v2` snapshot
+      // while `initializeSeededSession` aligns the child's live baseline to `v3`!
       const childConvOnlyId = SessionId('fork-child-conv-only');
-      const childConvOnly = ctx.sessions.fork(parentId, turn2End.seq, childConvOnlyId);
+      const childConvOnly = ctx.sessions.fork(parentId, turn2RewindSeq, childConvOnlyId);
       const childConvOnlyList = await ctx.turnRollback.listCheckpoints(childConvOnlyId);
+      const childConvOnlyEntries = readSessionCheckpoints(childConvOnly);
       assert.equal(childConvOnlyList.length, 2);
+      assert.equal(
+        childConvOnlyEntries[1].after?.tree,
+        parentEntries[1].after?.tree,
+        'child Turn 2 after must preserve true v2 snapshot instead of live v3',
+      );
       assert.equal(childConvOnlyList[0].turn, 1);
       assert.equal(childConvOnlyList[0].canRollback, true);
       assert.equal(childConvOnlyList[1].turn, 2);
       assert.equal(childConvOnlyList[1].isLatestTurn, true);
-      assert.equal(childConvOnlyList[1].isCurrentCode, true);
-      assert.equal(childConvOnlyList[1].canRollback, false);
+      assert.equal(childConvOnlyList[1].isCurrentCode, false);
+      assert.equal(childConvOnlyList[1].canRollback, true);
 
-      // Rolling back to Turn 1 inside the forked child must succeed cleanly
+      // In the child session, restoring code to Turn 2 brings disk back to TRUE v2 (not v3)
+      await ctx.turnRollback.rollbackTurn(childConvOnlyId, 2);
+      assert.equal(readFileSync(join(workspaceDir, 'counter.txt'), 'utf8'), 'v2\n');
+
+      // And continuing to roll back to Turn 1 inside the forked child brings disk to v1
       await ctx.turnRollback.rollbackTurn(childConvOnlyId, 1);
       assert.equal(readFileSync(join(workspaceDir, 'counter.txt'), 'utf8'), 'v1\n');
 
-      // And switching back to Turn 2 in the child restores v3 (disk at fork time)
-      await ctx.turnRollback.rollbackTurn(childConvOnlyId, 2);
-      assert.equal(readFileSync(join(workspaceDir, 'counter.txt'), 'utf8'), 'v3\n');
-      assert.ok(readSessionCheckpoints(childConvOnly)[1].after);
+      // Case B: "Restore conversation & code" at Turn 2 (restore disk to v2 first, then fork at Turn 2 rewindAtSeq).
+      // First restore disk back to v3 on parent via child (so parent baseline matches disk), then restore parent to Turn 2 (v2).
+      writeFileSync(join(workspaceDir, 'counter.txt'), 'v3\n');
+      await ctx.turnRollback.rollbackTurn(parentId, 2);
+      assert.equal(readFileSync(join(workspaceDir, 'counter.txt'), 'utf8'), 'v2\n');
 
-      // Case B: "Restore conversation & code" at Turn 1 (disk restored to v1 first, then fork at turn1End.seq).
-      // Then Turn 2 runs on the child (v1 -> v1-alt), and rolling back to Turn 1 restores v1!
-      await ctx.turnRollback.rollbackTurn(parentId, 1);
-      assert.equal(readFileSync(join(workspaceDir, 'counter.txt'), 'utf8'), 'v1\n');
       const childBothId = SessionId('fork-child-both');
-      const childBoth = ctx.sessions.fork(parentId, turn1End.seq, childBothId);
-      await ctx.turnRollback.waitForSession(childBothId);
+      const childBoth = ctx.sessions.fork(parentId, turn2RewindSeq, childBothId);
+      const childBothListBefore = await ctx.turnRollback.listCheckpoints(childBothId);
+      assert.equal(childBothListBefore.length, 2);
+      assert.equal(childBothListBefore[0].canRollback, true);
+      assert.equal(childBothListBefore[1].isCurrentCode, true);
+      assert.equal(childBothListBefore[1].canRollback, false);
 
-      childBoth.append('turn/start', { turn: 2 });
-      writeFileSync(join(workspaceDir, 'counter.txt'), 'v1-alt\n');
-      childBoth.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
-      await ctx.turnRollback.waitForSession(childBothId);
-
-      const childBothList = await ctx.turnRollback.listCheckpoints(childBothId);
-      assert.equal(childBothList.length, 2);
-      assert.equal(childBothList[0].turn, 1);
-      assert.equal(childBothList[0].canRollback, true);
-
+      // Continuing to roll back to Turn 1 from the child succeeds cleanly
       await ctx.turnRollback.rollbackTurn(childBothId, 1);
+      assert.equal(readFileSync(join(workspaceDir, 'counter.txt'), 'utf8'), 'v1\n');
+
+      // Case C: Official Fork button fallback (slices at turn1End.seq, excluding turn 1's after checkpoint)
+      // still re-anchors boundary Turn 1 so subsequent turns on the child can roll back to Turn 1.
+      const childOfficialForkId = SessionId('fork-child-official');
+      const childOfficialFork = ctx.sessions.fork(parentId, turn1End.seq, childOfficialForkId);
+      await ctx.turnRollback.waitForSession(childOfficialForkId);
+
+      childOfficialFork.append('turn/start', { turn: 2 });
+      writeFileSync(join(workspaceDir, 'counter.txt'), 'v1-alt\n');
+      childOfficialFork.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+      await ctx.turnRollback.waitForSession(childOfficialForkId);
+
+      const childOfficialList = await ctx.turnRollback.listCheckpoints(childOfficialForkId);
+      assert.equal(childOfficialList.length, 2);
+      assert.equal(childOfficialList[0].turn, 1);
+      assert.equal(childOfficialList[0].canRollback, true);
+      await ctx.turnRollback.rollbackTurn(childOfficialForkId, 1);
       assert.equal(readFileSync(join(workspaceDir, 'counter.txt'), 'utf8'), 'v1\n');
     } finally {
       await ctx.fiber.dispose();
