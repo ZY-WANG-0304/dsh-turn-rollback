@@ -76,6 +76,7 @@ test('TurnRollbackService uses unified restore-to-after-turn-N semantics with bi
       assert.equal(listAfterTurn1[0].canRollback, false);
       assert.equal(listAfterTurn1[0].canRewindConversation, false);
       assert.equal(listAfterTurn1[0].rewindAtSeq, turn1End.seq);
+      assert.equal(listAfterTurn1[0].nextUserPrompt, null);
 
       // Turn 2: conversation-only (NO code changes)
       session.append('turn/start', { turn: 2 });
@@ -108,11 +109,13 @@ test('TurnRollbackService uses unified restore-to-after-turn-N semantics with bi
       assert.equal(listAfterTurn2[0].canRollback, false);
       assert.equal(listAfterTurn2[0].canRewindConversation, true);
       assert.equal(listAfterTurn2[0].rewindAtSeq, turn1End.seq);
+      assert.equal(listAfterTurn2[0].nextUserPrompt, 'Explain what changed');
       assert.equal(listAfterTurn2[1].isLatestTurn, true);
       assert.equal(listAfterTurn2[1].isCurrentCode, true);
       assert.equal(listAfterTurn2[1].canRollback, false);
       assert.equal(listAfterTurn2[1].canRewindConversation, false);
       assert.equal(listAfterTurn2[1].rewindAtSeq, turn2End.seq);
+      assert.equal(listAfterTurn2[1].nextUserPrompt, null);
 
       // Turn 3: modifies app.js -> v = 3 AND adds extra.js
       session.append('turn/start', { turn: 3 });
@@ -156,6 +159,7 @@ test('TurnRollbackService uses unified restore-to-after-turn-N semantics with bi
       assert.equal(list[0].canRollback, true);
       assert.equal(list[0].canRewindConversation, true);
       assert.equal(list[0].rewindAtSeq, turn1End.seq);
+      assert.equal(list[0].nextUserPrompt, 'Explain what changed');
 
       // Turn 2: historical turn (same tree as Turn 1), differs from Turn 3 -> both enabled
       assert.equal(list[1].turn, 2);
@@ -166,6 +170,7 @@ test('TurnRollbackService uses unified restore-to-after-turn-N semantics with bi
       assert.equal(list[1].canRollback, true);
       assert.equal(list[1].canRewindConversation, true);
       assert.equal(list[1].rewindAtSeq, turn2End.seq);
+      assert.equal(list[1].nextUserPrompt, 'Bump v to 3');
 
       // Turn 3: latest turn & current code -> hidden (both false)
       assert.equal(list[2].turn, 3);
@@ -176,6 +181,7 @@ test('TurnRollbackService uses unified restore-to-after-turn-N semantics with bi
       assert.equal(list[2].canRollback, false);
       assert.equal(list[2].canRewindConversation, false);
       assert.equal(list[2].rewindAtSeq, turn3End.seq);
+      assert.equal(list[2].nextUserPrompt, null);
 
       // Bidirectional code restore #1: Turn 3 -> Turn 1 (disk reverts to end of Turn 1: v = 2, extra.js removed)
       await ctx.turnRollback.rollbackTurn(sessionId, 1);

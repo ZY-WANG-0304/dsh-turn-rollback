@@ -263,6 +263,14 @@ window.__ModuleLoader__.load({
       }, [open]);
 
       React.useEffect(() => {
+        if (!state.statusKey) return undefined;
+        const timer = setTimeout(() => {
+          setState((prev) => (prev.statusKey ? { ...prev, statusKey: '' } : prev));
+        }, 3000);
+        return () => clearTimeout(timer);
+      }, [state.statusKey]);
+
+      React.useEffect(() => {
         if (!sessionId || !messageId) {
           setCheckpoint(null);
           return undefined;
@@ -308,19 +316,11 @@ window.__ModuleLoader__.load({
         await refreshSessionCheckpoints(sessionId, { force: true });
       };
 
-      React.useEffect(() => {
-        if (!state.statusKey) return undefined;
-        const timer = setTimeout(() => {
-          setState((prev) => (prev.statusKey ? { ...prev, statusKey: '' } : prev));
-        }, 3000);
-        return () => clearTimeout(timer);
-      }, [state.statusKey]);
-
       const runForkConversation = async () => {
         if (typeof forkAndOpen !== 'function' || typeof checkpoint?.rewindAtSeq !== 'number') {
           throw new Error(translate('error.forkUnavailable'));
         }
-        await forkAndOpen(checkpoint.rewindAtSeq);
+        await forkAndOpen(checkpoint.rewindAtSeq, checkpoint.nextUserPrompt ?? null);
       };
 
       const executeAction = async (actionId) => {
@@ -474,6 +474,7 @@ window.__ModuleLoader__.load({
         locale: { required: true },
         sessions: { required: false },
         uiWorkspace: { required: false },
+        conversation: { required: false },
       },
       apply(ctx) {
         ctx.effect(
@@ -490,12 +491,13 @@ window.__ModuleLoader__.load({
               inject: (sessionId) => {
                 const sessions = ctx.get?.('sessions') ?? ctx.sessions;
                 const uiWorkspace = ctx.get?.('uiWorkspace') ?? ctx.uiWorkspace;
+                const conversation = ctx.get?.('conversation') ?? ctx.conversation;
                 const canForkApi = typeof sessions?.fork === 'function';
                 return {
                   sessionId,
                   canForkApi,
                   forkAndOpen: canForkApi
-                    ? async (atSeq) => {
+                    ? async (atSeq, prefillPrompt) => {
                         const childId = await sessions.fork({
                           sessionId,
                           atSeq,
@@ -503,6 +505,34 @@ window.__ModuleLoader__.load({
                         });
                         if (typeof uiWorkspace?.openSession === 'function') {
                           uiWorkspace.openSession(childId);
+                        }
+                        if (
+                          typeof prefillPrompt === 'string' &&
+                          prefillPrompt.length > 0 &&
+                          typeof conversation?.input?.requestDraftInitialization === 'function'
+                        ) {
+                          const tryPrefill = () => {
+                            try {
+                              const binding = sessions.binding?.(childId);
+                              if (!binding) return false;
+                              const outcome = conversation.input.requestDraftInitialization(binding, {
+                                prompt: prefillPrompt,
+                                whenDraftExists: 'replace',
+                              });
+                              return outcome === 'applied';
+                            } catch {
+                              return false;
+                            }
+                          };
+                          if (!tryPrefill()) {
+                            queueMicrotask(() => {
+                              if (!tryPrefill()) {
+                                setTimeout(() => {
+                                  tryPrefill();
+                                }, 50);
+                              }
+                            });
+                          }
                         }
                         return childId;
                       }

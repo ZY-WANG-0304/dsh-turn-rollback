@@ -49,6 +49,25 @@ function hasNonEmptyTextBlock(message) {
   return blocks.some((block) => block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '');
 }
 
+function extractRealUserPrompt(eventData) {
+  const message =
+    eventData && typeof eventData === 'object' && eventData.message && typeof eventData.message === 'object'
+      ? eventData.message
+      : eventData;
+  if (!message || typeof message !== 'object') return null;
+  if (message.source?.kind !== 'user') return null;
+  const blocks = message.content;
+  if (!Array.isArray(blocks)) return null;
+  const parts = [];
+  for (const block of blocks) {
+    if (block?.type === 'text' && typeof block.text === 'string') {
+      parts.push(block.text);
+    }
+  }
+  const joined = parts.join('\n').trim();
+  return joined.length > 0 ? joined : null;
+}
+
 /**
  * Extract per-turn rewind metadata and recorded Shadow Git checkpoints from a
  * DSH Session's durable log.
@@ -71,6 +90,8 @@ export function readSessionCheckpointsState(session) {
   const closingMessageIdByTurn = new Map();
   const turnEndSeqByTurn = new Map();
   const seenTurns = new Set();
+  /** @type {Array<{ seq: number; prompt: string | null }>} */
+  const realUserMessages = [];
   let currentBaseline = null;
   let maxCompletedTurn = null;
 
@@ -92,6 +113,19 @@ export function readSessionCheckpointsState(session) {
             maxCompletedTurn = turn;
           }
         }
+      }
+      continue;
+    }
+    if (event.type === 'user/message') {
+      const message =
+        event.data && typeof event.data === 'object' && event.data.message && typeof event.data.message === 'object'
+          ? event.data.message
+          : event.data;
+      if (message?.source?.kind === 'user' && typeof event.seq === 'number') {
+        realUserMessages.push({
+          seq: event.seq,
+          prompt: extractRealUserPrompt(event.data),
+        });
       }
       continue;
     }
@@ -147,6 +181,13 @@ export function readSessionCheckpointsState(session) {
       existing.after && currentBaseline && !sameSnapshot(existing.after, currentBaseline),
     );
     const canRewindConversation = Boolean(!isLatestTurn && typeof rewindAtSeq === 'number');
+    let nextUserPrompt = null;
+    if (typeof rewindAtSeq === 'number') {
+      const nextUserMsg = realUserMessages.find((item) => item.seq > rewindAtSeq);
+      if (nextUserMsg && typeof nextUserMsg.prompt === 'string' && nextUserMsg.prompt.length > 0) {
+        nextUserPrompt = nextUserMsg.prompt;
+      }
+    }
     entries.push({
       ...existing,
       messageId,
@@ -155,6 +196,7 @@ export function readSessionCheckpointsState(session) {
       isCurrentCode,
       canRollback,
       canRewindConversation,
+      nextUserPrompt,
     });
   }
   return { entries, currentBaseline, maxCompletedTurn };
@@ -288,6 +330,9 @@ export class TurnRollbackService extends Service {
       canRollback: Boolean(entry.canRollback),
       rewindAtSeq: typeof entry.rewindAtSeq === 'number' ? entry.rewindAtSeq : null,
       canRewindConversation: Boolean(entry.canRewindConversation),
+      nextUserPrompt: typeof entry.nextUserPrompt === 'string' && entry.nextUserPrompt.length > 0
+        ? entry.nextUserPrompt
+        : null,
     }));
   }
 
