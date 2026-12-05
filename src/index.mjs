@@ -191,6 +191,7 @@ export class TurnRollbackService extends Service {
   }
 
   async captureBeforeTurn(session, turn) {
+    if (this.beforeBySession.get(session.id)?.has(turn)) return;
     const cwd = this.resolveCwd(session);
     if (!(await isSnapshotableDirectory(cwd))) return;
     const ref = this.config.pinGitRefs
@@ -310,6 +311,20 @@ export class TurnRollbackService extends Service {
         const turn = event.data.turn;
         void this.enqueue(session.id, () => this.captureAfterTurn(session, turn));
       }
+    });
+
+    // Synchronize via DSH's standard `agent/pre-step` waterfall hook so neither native
+    // nor external agent loops race ahead of the pre-turn `before` snapshot capture.
+    this.ctx.on('agent/pre-step', async ({ agent, turn, step, signal }, next) => {
+      const session = agent?.session;
+      if (step === 1 && session && !signal?.aborted) {
+        if (typeof turn === 'number' && !this.beforeBySession.get(session.id)?.has(turn)) {
+          await this.enqueue(session.id, () => this.captureBeforeTurn(session, turn));
+        } else {
+          await this.waitForSession(session.id);
+        }
+      }
+      return next();
     });
 
     this.ctx.on('session/disposed', (session) => {

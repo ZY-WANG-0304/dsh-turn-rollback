@@ -158,3 +158,66 @@ test('TurnRollbackService captures per-turn Shadow Git checkpoints, computes rew
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('TurnRollbackService synchronizes pre-turn capture via agent/pre-step waterfall without explicit waitForSession', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-turn-rollback-prestep-'));
+  const workspaceDir = join(root, 'workspace');
+  const storageDir = join(root, 'shadow-storage');
+  try {
+    mkdirSync(workspaceDir, { recursive: true });
+    writeFileSync(join(workspaceDir, 'note.txt'), 'before-turn-1\n');
+
+    const ctx = new Context();
+    await ctx.plugin(SessionStore).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
+    await ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: workspaceDir }).await();
+    await ctx.plugin(TurnRollbackService, { enabled: true, pinGitRefs: false, storageDir }).await();
+    try {
+      const sessionId = SessionId('rollback-prestep-1');
+      const session = ctx.sessions.create(sessionId, { meta: { cwd: workspaceDir } });
+      const fakeAgent = { id: sessionId, session };
+      const controller = new AbortController();
+
+      // Emit turn/start WITHOUT awaiting waitForSession: before-turn snapshot runs asynchronously.
+      session.append('turn/start', { turn: 1 });
+
+      // Dispatch standard DSH agent/pre-step waterfall (step === 1).
+      // TurnRollbackService must block next() until the `before` snapshot is safely recorded.
+      let beforeReadyDuringFallback = false;
+      const decision = await ctx.waterfall(
+        'agent/pre-step',
+        {
+          agent: fakeAgent,
+          messages: [],
+          turn: 1,
+          step: 1,
+          signal: controller.signal,
+          modelSelection: { provider: 'mock', model: 'mock-1' },
+        },
+        () => {
+          beforeReadyDuringFallback = readSessionCheckpoints(session).some(
+            (entry) => entry.turn === 1 && Boolean(entry.before),
+          );
+          return Promise.resolve({ kind: 'enter', messages: [] });
+        },
+      );
+      assert.equal(decision.kind, 'enter');
+      assert.equal(beforeReadyDuringFallback, true, 'before snapshot must complete before agent/pre-step resolves');
+
+      // Mutate file immediately after pre-step resolves — before snapshot must already hold `before-turn-1\n`.
+      writeFileSync(join(workspaceDir, 'note.txt'), 'after-turn-1\n');
+      session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+
+      const checkpoints = await ctx.turnRollback.listCheckpoints(sessionId);
+      assert.equal(checkpoints.length, 1);
+      assert.equal(checkpoints[0].canRollback, true);
+
+      await ctx.turnRollback.rollbackTurn(sessionId, 1);
+      assert.equal(readFileSync(join(workspaceDir, 'note.txt'), 'utf8'), 'before-turn-1\n');
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
