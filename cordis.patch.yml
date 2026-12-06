@@ -1,11 +1,10 @@
 # DSH Turn Rollback standalone bundle
 #
-# Mounts `dsh-turn-rollback` to capture per-turn Git tree/index snapshots and
-# expose guarded turn rollback actions in `conversation.chat.assistant-actions`.
+# Mounts `dsh-turn-rollback` to capture per-turn Shadow Git workspace snapshots
+# and expose a Rewind menu (conversation & code restore) in `conversation.chat.assistant-actions`.
 
 - insert:
     - id: turn-rollback
       name: 'dsh-turn-rollback'
       config:
         enabled: true
-        pinGitRefs: true
