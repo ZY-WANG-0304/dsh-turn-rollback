@@ -282,7 +282,12 @@ window.__ModuleLoader__.load({
           if (match) {
             setState((prev) => {
               const clearStatus = Boolean(prev.statusKey && (match.canRollback || !match.isCurrentCode));
-              const clearError = Boolean(prev.error && !match.canRollback);
+              const matchHasAnyAction =
+                Boolean(match.canRollback) ||
+                (Boolean(match.canRewindConversation) &&
+                  typeof match.rewindAtSeq === 'number' &&
+                  canForkApi);
+              const clearError = Boolean(prev.error && !matchHasAnyAction);
               if (!clearStatus && !clearError) return prev;
               return {
                 ...prev,
@@ -296,7 +301,7 @@ window.__ModuleLoader__.load({
         // refresh the shared store so both the new turn and all earlier turns update.
         scheduleSessionRefresh(sessionId, [0, 350, 1000]);
         return unsubscribe;
-      }, [sessionId, messageId]);
+      }, [sessionId, messageId, canForkApi]);
 
       const canRollbackCode = Boolean(checkpoint?.canRollback);
       const canRewindConversation =
@@ -445,8 +450,8 @@ window.__ModuleLoader__.load({
         : null;
 
       const anchorEl =
-        buttonEl && Tooltip && !open
-          ? h(Tooltip, { label, side: 'bottom' }, buttonEl)
+        buttonEl && Tooltip
+          ? h(Tooltip, { label, side: 'bottom', disabled: open }, buttonEl)
           : buttonEl;
 
       const actionControl =

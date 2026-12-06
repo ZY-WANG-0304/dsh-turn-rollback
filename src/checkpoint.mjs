@@ -275,6 +275,10 @@ export async function restoreSnapshot(cwd, latest, target, options = {}) {
     target?.shadowDir ||
     (await ensureShadowRepo(workTree, options.storageDir)).shadowDir;
 
+  if (!existsSync(join(shadowDir, 'HEAD'))) {
+    throw new Error('Turn rollback snapshot storage is missing or was removed; rollback aborted.');
+  }
+
   const [currentTree, gitMeta] = await Promise.all([
     writeWorkingTree(shadowDir, workTree),
     readRealGitMetadata(workTree),

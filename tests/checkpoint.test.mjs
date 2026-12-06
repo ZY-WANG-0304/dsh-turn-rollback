@@ -157,3 +157,24 @@ test('concurrent ensureShadowRepo and captureSnapshot calls share initialization
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('restoreSnapshot reports a clear error when shadow repo storage is missing', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-turn-rollback-missing-shadow-'));
+  const workDir = join(root, 'workspace');
+  const storageDir = join(root, 'shadow-store');
+  try {
+    mkdirSync(workDir, { recursive: true });
+    writeFileSync(join(workDir, 'a.txt'), 'v1\n');
+    const s1 = await captureSnapshot(workDir, { storageDir });
+    writeFileSync(join(workDir, 'a.txt'), 'v2\n');
+    const s2 = await captureSnapshot(workDir, { storageDir });
+
+    rmSync(s1.shadowDir, { recursive: true, force: true });
+    await assert.rejects(
+      () => restoreSnapshot(workDir, s2, s1, { storageDir }),
+      /snapshot storage is missing/i,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

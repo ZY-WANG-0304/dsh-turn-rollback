@@ -8,13 +8,16 @@
  *   without mutating the workspace's own `.git` directory or requiring a Git repo.
  * - Uses a unified "restore to after turn N" anchor across all turns (aligned
  *   with DSH's adjacent Fork button): `turn[N].after` for workspace code and
- *   `turn[N].endSeq` for conversation fork boundaries, with reversible
- *   `currentBaseline` tracking across `after` and `restored` events.
+ *   `turn[N].after` event seq (falling back to `turn[N].endSeq`) for conversation
+ *   fork boundaries, with reversible `currentBaseline` tracking across `after`
+ *   and `restored` events.
  * - Exposes authenticated HTTP routes under `ctx.connection.fetch` (when mounted)
  *   so the browser half (`./client`) can query checkpoint availability and trigger
  *   guarded turn rollbacks right from `conversation.chat.assistant-actions`.
  */
 
+import { realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { Service } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session';
@@ -28,6 +31,16 @@ import {
 export const CHECKPOINT_RECORD_TYPE = 'plugin:dsh-turn-rollback/checkpoint';
 export const CHECKPOINTS_LIST_PATH = '/api/dsh-turn-rollback/checkpoints';
 export const CHECKPOINT_RESTORE_PATH = '/api/dsh-turn-rollback/restore';
+
+function canonicalLockKey(cwd) {
+  if (!cwd) return '';
+  const resolved = resolve(String(cwd));
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
 
 function hasNonEmptyTextBlock(message) {
   const blocks = message?.content;
@@ -109,6 +122,10 @@ export function readSessionCheckpointsState(session) {
       continue;
     }
     if (event.type === 'session/end-seed') {
+      if (pendingAfterTurn !== null && typeof event.seq === 'number') {
+        postEndCutoffSeqByTurn.set(pendingAfterTurn, event.seq);
+        pendingAfterTurn = null;
+      }
       continue;
     }
     if (event.type === 'user/message') {
@@ -292,7 +309,7 @@ export class TurnRollbackService extends Service {
   }
 
   withWorkspaceLock(cwd, task) {
-    const key = String(cwd || '');
+    const key = canonicalLockKey(cwd);
     const previous = this.workspaceLocks.get(key) ?? Promise.resolve();
     const run = previous.then(task, task);
     const settled = run
@@ -335,7 +352,6 @@ export class TurnRollbackService extends Service {
     const snapshot = await captureSnapshot(cwd, {
       storageDir: this.config.storageDir,
     });
-    this.turnOneBeforeCaptured.add(session.id);
     try {
       appendPluginRecord(session, CHECKPOINT_RECORD_TYPE, {
         turn: 1,
@@ -343,6 +359,7 @@ export class TurnRollbackService extends Service {
         cwd,
         snapshot,
       });
+      this.turnOneBeforeCaptured.add(session.id);
     } catch {
       // Session may have been disposed before async git finished
     }
@@ -367,11 +384,13 @@ export class TurnRollbackService extends Service {
   }
 
   /**
-   * Seeded (forked) sessions slice the parent log at `turn[N].endSeq`, which omits
-   * the parent's `phase: 'after'` checkpoint appended just after `turn/end` and may
-   * inherit a stale `currentBaseline` if the user forked without restoring code.
-   * Re-anchor the boundary turn's `after` snapshot (when missing) and align
-   * `currentBaseline` with the live workspace at fork creation time.
+   * Align a newly created seeded (forked) session's baseline with the live workspace:
+   * - When forked via Rewind ("Restore conversation only"), `turn[N].after` is
+   *   already inherited in the seed; if disk holds newer code, record a `turn: 0`
+   *   `restored` baseline so the child can roll back to `turn[N].after` or earlier
+   *   turns without hitting the drift guard.
+   * - When forked via DSH's official Fork button (sliced at `turn[N].endSeq`,
+   *   excluding `turn[N].after`), re-anchor the boundary turn's `after` snapshot.
    */
   async initializeSeededSession(session) {
     if (!session?.header?.isSeeded) return;
@@ -470,9 +489,14 @@ export class TurnRollbackService extends Service {
   async [Service.init]() {
     if (!this.config.enabled) return;
 
-    this.ctx.on('session/created', (session) => {
-      if (session?.header?.isSeeded) {
-        void this.enqueue(session.id, () => this.initializeSeededSession(session));
+    // Use DSH's serial `agent/created` event (`source === 'startup'` for fresh
+    // creates including forks vs `source === 'resume'` for persisted loads) so
+    // resuming a previously forked session never overwrites `currentBaseline` and
+    // silently disables the external-edit drift guard.
+    this.ctx.on('agent/created', async ({ agent, source }) => {
+      const session = agent?.session;
+      if (source === 'startup' && session?.header?.isSeeded === true) {
+        await this.enqueue(session.id, () => this.initializeSeededSession(session));
       }
     });
 

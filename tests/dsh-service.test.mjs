@@ -5,10 +5,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
-import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm';
+import AgentRegistry from '@deepseek-ai/dsh-agent';
+import AgentLoop from '@deepseek-ai/dsh-agent-loop';
+import LlmRuntime, { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm';
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy';
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session';
+import SessionStore, { SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session';
+import { buildForkSeed } from '@deepseek-ai/dsh-session/fork';
+import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
+import SystemPromptRegistry from '@deepseek-ai/dsh-system-prompt';
+import ToolRegistry from '@deepseek-ai/dsh-tools';
+import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native';
 import TurnRollbackService, {
   CHECKPOINT_RECORD_TYPE,
   CHECKPOINTS_LIST_PATH,
@@ -324,20 +331,42 @@ test('TurnRollbackService synchronizes pre-turn capture via agent/pre-step water
   }
 });
 
-test('TurnRollbackService preserves boundary checkpoint and disk baseline across forked sessions', async () => {
+test('TurnRollbackService handles fresh forks, resumed forks (drift guard intact), and re-fork seed cutoffs via agent/created', async () => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-turn-rollback-fork-'));
   const workspaceDir = join(root, 'workspace');
   const storageDir = join(root, 'shadow-storage');
+  const sessionsDir = join(root, 'sessions');
   try {
     mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(sessionsDir, { recursive: true });
     writeFileSync(join(workspaceDir, 'counter.txt'), 'v0\n');
 
     const ctx = new Context();
     await ctx.plugin(SessionStore).await();
     await ctx.plugin(SessionProjectionRegistry).await();
+    await ctx.plugin(JsonlPersistence, { root: sessionsDir }).await();
+    await ctx.plugin(LlmRuntime).await();
+    await ctx.plugin(SystemPromptRegistry, { personaPrefix: 'Test' }).await();
+    await ctx.plugin(ToolRegistry).await();
+    await ctx.plugin(NativeToolExecutor).await();
+    await ctx.plugin(AgentRegistry).await();
+    await ctx.plugin(AgentLoop, { agents: [] }).await();
     await ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: workspaceDir }).await();
     await ctx.plugin(TurnRollbackService, { enabled: true, storageDir }).await();
     try {
+      const createForkViaAgentCreated = async (sourceId, boundarySeq, childId) => {
+        const source = ctx.sessions.get(sourceId);
+        const seed = buildForkSeed(source.snapshotEvents(), boundarySeq);
+        const handle = await ctx.agents.create({
+          sessionId: childId,
+          seed,
+          inheritedEventCount: SessionLogOffset(boundarySeq + 1),
+          meta: { cwd: workspaceDir, isSeeded: true },
+          agentOptions: { provider: 'mock', model: 'mock-1' },
+        });
+        return handle;
+      };
+
       const parentId = SessionId('fork-parent-1');
       const parent = ctx.sessions.create(parentId, { meta: { cwd: workspaceDir } });
 
@@ -369,9 +398,10 @@ test('TurnRollbackService preserves boundary checkpoint and disk baseline across
 
       // Case A: "Restore conversation only" at Turn 2 (disk stays at v3).
       // Forking at Turn 2's `rewindAtSeq` preserves Turn 2's TRUE `v2` snapshot
-      // while `initializeSeededSession` aligns the child's live baseline to `v3`!
+      // while `agent/created` (`source: 'startup'`) aligns the child's live baseline to `v3`!
       const childConvOnlyId = SessionId('fork-child-conv-only');
-      const childConvOnly = ctx.sessions.fork(parentId, turn2RewindSeq, childConvOnlyId);
+      const childConvOnlyHandle = await createForkViaAgentCreated(parentId, turn2RewindSeq, childConvOnlyId);
+      const childConvOnly = childConvOnlyHandle.agent.session;
       const childConvOnlyList = await ctx.turnRollback.listCheckpoints(childConvOnlyId);
       const childConvOnlyEntries = readSessionCheckpoints(childConvOnly);
       assert.equal(childConvOnlyList.length, 2);
@@ -394,30 +424,49 @@ test('TurnRollbackService preserves boundary checkpoint and disk baseline across
       // And continuing to roll back to Turn 1 inside the forked child brings disk to v1
       await ctx.turnRollback.rollbackTurn(childConvOnlyId, 1);
       assert.equal(readFileSync(join(workspaceDir, 'counter.txt'), 'utf8'), 'v1\n');
+      await childConvOnlyHandle.dispose();
 
       // Case B: "Restore conversation & code" at Turn 2 (restore disk to v2 first, then fork at Turn 2 rewindAtSeq).
-      // First restore disk back to v3 on parent via child (so parent baseline matches disk), then restore parent to Turn 2 (v2).
       writeFileSync(join(workspaceDir, 'counter.txt'), 'v3\n');
       await ctx.turnRollback.rollbackTurn(parentId, 2);
       assert.equal(readFileSync(join(workspaceDir, 'counter.txt'), 'utf8'), 'v2\n');
 
       const childBothId = SessionId('fork-child-both');
-      const childBoth = ctx.sessions.fork(parentId, turn2RewindSeq, childBothId);
+      const childBothHandle = await createForkViaAgentCreated(parentId, turn2RewindSeq, childBothId);
       const childBothListBefore = await ctx.turnRollback.listCheckpoints(childBothId);
       assert.equal(childBothListBefore.length, 2);
       assert.equal(childBothListBefore[0].canRollback, true);
       assert.equal(childBothListBefore[1].isCurrentCode, true);
       assert.equal(childBothListBefore[1].canRollback, false);
 
-      // Continuing to roll back to Turn 1 from the child succeeds cleanly
+      // Case B2: Dispose childBoth with ZERO new turns, edit files manually offline, then
+      // resume via real `ctx.agents.resume(...)` (`agent/created` with `source: 'resume'`).
+      // Drift guard MUST stay intact and refuse to clobber the manual edit!
+      await childBothHandle.dispose();
+      writeFileSync(join(workspaceDir, 'counter.txt'), 'v2-manual-offline-edit\n');
+      const resumedHandle = await ctx.agents.resume({
+        resumeSessionId: childBothId,
+        agentOptions: { provider: 'mock', model: 'mock-1' },
+      });
+      assert.equal(resumedHandle.agent.session.header.isSeeded, true);
+      await assert.rejects(
+        () => ctx.turnRollback.rollbackTurn(childBothId, 1),
+        /changed externally/i,
+      );
+      assert.equal(readFileSync(join(workspaceDir, 'counter.txt'), 'utf8'), 'v2-manual-offline-edit\n');
+
+      // Restore disk back to v2 and verify rollback on the resumed forked session succeeds
+      writeFileSync(join(workspaceDir, 'counter.txt'), 'v2\n');
       await ctx.turnRollback.rollbackTurn(childBothId, 1);
       assert.equal(readFileSync(join(workspaceDir, 'counter.txt'), 'utf8'), 'v1\n');
+      await resumedHandle.dispose();
 
-      // Case C: Official Fork button fallback (slices at turn1End.seq, excluding turn 1's after checkpoint)
-      // still re-anchors boundary Turn 1 so subsequent turns on the child can roll back to Turn 1.
+      // Case C: Official Fork button fallback (slices at turn1End.seq, excluding turn 1's after checkpoint):
+      // 1) Re-anchors boundary Turn 1 so subsequent turns on the child can roll back to Turn 1.
+      // 2) Re-forking back to Turn 1 MUST NOT cross `session/end-seed` (rewindAtSeq falls back to turn1End.seq).
       const childOfficialForkId = SessionId('fork-child-official');
-      const childOfficialFork = ctx.sessions.fork(parentId, turn1End.seq, childOfficialForkId);
-      await ctx.turnRollback.waitForSession(childOfficialForkId);
+      const childOfficialForkHandle = await createForkViaAgentCreated(parentId, turn1End.seq, childOfficialForkId);
+      const childOfficialFork = childOfficialForkHandle.agent.session;
 
       childOfficialFork.append('turn/start', { turn: 2 });
       writeFileSync(join(workspaceDir, 'counter.txt'), 'v1-alt\n');
@@ -428,8 +477,23 @@ test('TurnRollbackService preserves boundary checkpoint and disk baseline across
       assert.equal(childOfficialList.length, 2);
       assert.equal(childOfficialList[0].turn, 1);
       assert.equal(childOfficialList[0].canRollback, true);
+      const officialEndSeed = childOfficialFork.snapshotEvents().find((ev) => ev.type === 'session/end-seed');
+      assert.ok(officialEndSeed, 'forked session should have session/end-seed');
+      assert.equal(
+        childOfficialList[0].rewindAtSeq,
+        turn1End.seq,
+        'rewindAtSeq must not cross session/end-seed when re-forking an official fork',
+      );
+      assert.ok(childOfficialList[0].rewindAtSeq < officialEndSeed.seq);
+      const grandchildSeed = buildForkSeed(childOfficialFork.snapshotEvents(), childOfficialList[0].rewindAtSeq);
+      const endSeedMarkers = grandchildSeed.filter(
+        (ev) => ev.type === 'session/end-seed' && ev.data?.inherited === true,
+      );
+      assert.equal(endSeedMarkers.length, 1);
+
       await ctx.turnRollback.rollbackTurn(childOfficialForkId, 1);
       assert.equal(readFileSync(join(workspaceDir, 'counter.txt'), 'utf8'), 'v1\n');
+      await childOfficialForkHandle.dispose();
     } finally {
       await ctx.fiber.dispose();
     }
