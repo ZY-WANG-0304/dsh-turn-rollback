@@ -1,6 +1,6 @@
 {
   "name": "dsh-turn-rollback",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "Per-turn Shadow Git checkpointing and conversation/code rewind menu for DeepSeek Harness (DSH)",
   "license": "MIT",
