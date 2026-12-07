@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -9,6 +9,7 @@ import {
   ensureShadowRepo,
   isGitWorktree,
   isSnapshotableDirectory,
+  pruneStaleShadowRepos,
   restoreSnapshot,
   sameSnapshot,
 } from '../src/checkpoint.mjs';
@@ -174,6 +175,80 @@ test('restoreSnapshot reports a clear error when shadow repo storage is missing'
       () => restoreSnapshot(workDir, s2, s1, { storageDir }),
       /snapshot storage is missing/i,
     );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('captureSnapshot auto-rebuilds corrupted shadow repo and ignores cache/dot-build artifacts', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-turn-rollback-recover-'));
+  const workDir = join(root, 'workspace');
+  const storageDir = join(root, 'shadow-store');
+  try {
+    mkdirSync(join(workDir, '.build'), { recursive: true });
+    mkdirSync(join(workDir, '.cache'), { recursive: true });
+    writeFileSync(join(workDir, 'a.txt'), 'v1\n');
+    writeFileSync(join(workDir, '.build', 'bundle.dmg'), 'binary-artifact\n');
+    writeFileSync(join(workDir, '.cache', 'tmp.bin'), 'cache-artifact\n');
+    const first = await captureSnapshot(workDir, { storageDir });
+
+    // Corrupt the shadow repo HEAD and objects to simulate broken state after external cleanup
+    writeFileSync(join(first.shadowDir, 'HEAD'), 'corrupted-head\n');
+    rmSync(join(first.shadowDir, 'objects'), { recursive: true, force: true });
+
+    // Cleaning .build/.cache artifacts + capturing again should self-heal instead of throwing
+    rmSync(join(workDir, '.build'), { recursive: true, force: true });
+    rmSync(join(workDir, '.cache'), { recursive: true, force: true });
+    const recovered = await captureSnapshot(workDir, { storageDir });
+    assert.equal(recovered.tree, first.tree);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('captureSnapshot tracks build/dist/release unless ignored by .gitignore', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-turn-rollback-build-dir-'));
+  const workDir = join(root, 'workspace');
+  const storageDir = join(root, 'shadow-store');
+  try {
+    mkdirSync(join(workDir, 'build'), { recursive: true });
+    writeFileSync(join(workDir, 'build', 'config.txt'), 'v1\n');
+    const first = await captureSnapshot(workDir, { storageDir });
+
+    writeFileSync(join(workDir, 'build', 'config.txt'), 'v2\n');
+    const second = await captureSnapshot(workDir, { storageDir });
+    assert.notEqual(second.tree, first.tree);
+
+    await restoreSnapshot(workDir, second, first, { storageDir });
+    assert.equal(readFileSync(join(workDir, 'build', 'config.txt'), 'utf8'), 'v1\n');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('pruneStaleShadowRepos removes expired shadow dirs while keeping recently captured aged repos', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-turn-rollback-prune-'));
+  const workDir = join(root, 'workspace');
+  const storageDir = join(root, 'shadow-store');
+  const staleDir = join(storageDir, 'shadow-repos', 'stale-repo');
+  try {
+    mkdirSync(workDir, { recursive: true });
+    writeFileSync(join(workDir, 'a.txt'), 'v1\n');
+    const initial = await captureSnapshot(workDir, { storageDir });
+
+    mkdirSync(staleDir, { recursive: true });
+    const oldDate = new Date(Date.now() - 20 * 24 * 60 * 60 * 1000);
+    utimesSync(staleDir, oldDate, oldDate);
+    utimesSync(initial.shadowDir, oldDate, oldDate);
+
+    // Capturing a new snapshot refreshes activity timestamp so active repos older than 14 days are preserved
+    writeFileSync(join(workDir, 'a.txt'), 'v2\n');
+    await captureSnapshot(workDir, { storageDir });
+
+    const removed = await pruneStaleShadowRepos(storageDir, '', 14 * 24 * 60 * 60 * 1000);
+    assert.equal(removed, 1);
+    assert.equal(existsSync(staleDir), false);
+    assert.equal(existsSync(initial.shadowDir), true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
