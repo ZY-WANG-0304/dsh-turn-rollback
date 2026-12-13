@@ -21,18 +21,21 @@
     "rollback",
     "checkpoint"
   ],
+  "icon": "./icon.svg",
   "main": "./src/index.mjs",
   "exports": {
     ".": "./src/index.mjs",
     "./checkpoint": "./src/checkpoint.mjs",
     "./client": "./src/client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
+    "./icon": "./icon.svg",
     "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "files": [
     "src",
     "cordis.patch.yml",
+    "icon.svg",
     "locale/*.json",
     "README.md",
     "LICENSE"

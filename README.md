@@ -1,30 +1,26 @@
-# `dsh-turn-rollback`
+# Turn Rewind (`dsh-turn-rollback`)
 
-Per-turn Shadow Git checkpointing and conversation/code Rewind menu for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai).
+Per-turn workspace checkpointing and one-click conversation & code rewind for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai).
 
-## Features
+Turn Rewind automatically captures an isolated Shadow Git snapshot at the end of every agent turn, and adds a native **Rewind** menu to each assistant message so you can safely jump back—or forward—across turns without touching your repository's `.git` history.
 
-- **Shadow Git snapshots (no `.git` required)**: Stores snapshots in an isolated bare Shadow Git repository under `${DSH_HOME:-~/.dsh}/turn-rollback/shadow-repos/<hash>`. Works in plain non-Git directories and Git repos (including superprojects with dirty or newly initialized nested Git repositories/submodules) without ever touching your workspace `.git` or `refs/`. Note: edits inside nested Git repositories / submodules are skipped rather than tracked, and if a turn edits `.gitignore` to newly ignore an already-existing file on disk, restoring across that `.gitignore` transition may fail safely rather than overwriting the newly ignored file.
-- **Unified "restore to after turn N" semantics**: Every assistant reply anchors to the state immediately after turn `N` completed (`turn[N].after` for code; `rewindAtSeq` includes `turn[N].after` when recorded before subsequent events and falls back to `turn[N].endSeq`) — aligned with DSH's adjacent Fork button. Supports bidirectional reversible code switching (e.g., Turn 3 → Turn 1 → Turn 3).
-- **Low-overhead capture with turn-1 baseline**: Synchronizes an initial `before` baseline before Turn 1 via DSH's native `agent/pre-step` hook, and captures one `after` snapshot at each `turn/end`.
-- **Drift-guarded surgical restore**: Applies a binary patch (`git diff --binary` + `git apply`) and refuses to overwrite out-of-band manual edits or branch/`HEAD` switches. Ignored files (`.gitignore`, `node_modules/`, `.env`, build artifacts) are never deleted.
-- **Native DSH Rewind menu & draft prefill**: Mounts a borderless `28×28` icon button and native DSH `Menu` popover inside `conversation.chat.assistant-actions` (localized in `zh` and `en`) offering:
-  1. **Restore conversation & code** (two-click confirm)
-  2. **Restore conversation only (keep current code)**
-  3. **Restore code only (keep conversation)** (two-click confirm)
-  When restoring conversation, the next rolled-back user message is automatically prefilled into the forked session's composer.
-- **Standalone & decoupled**: Works out of the box with both native DSH agent loops and external coding agents (`dsh-external-agents`) via standard DSH hooks (`agent/created`, `session/event`, `agent/pre-step`).
+## Highlights
+
+- **Rewind conversation, code, or both** — Every assistant reply anchors to the exact state right after that turn completed. Choose **Restore conversation & code**, **Restore conversation only**, or **Restore code only** directly from the assistant action bar.
+- **Reversible bidirectional switching** — Switching code back to Turn 1 does not destroy later snapshots; you can jump forward to Turn 3 again at any time.
+- **Works with or without Git** — Snapshots live in an isolated Shadow Git repository under `${DSH_HOME:-~/.dsh}/turn-rollback/shadow-repos/<hash>`, leaving your workspace `.git`, branches, and `refs/` completely untouched.
+- **Drift-guarded surgical restore** — Restores via binary patches (`git diff --binary` + `git apply`), refuses to overwrite out-of-band manual edits or branch/`HEAD` switches, and preserves ignored files (`.gitignore`, `node_modules/`, `.env`, build outputs).
+- **Composer draft prefill** — When rewinding a conversation, the next rolled-back user prompt is automatically prefilled into the forked session's input box so you can refine and resend immediately.
+- **Drop-in compatibility** — Works with both native DSH agent loops and external coding agents (`dsh-external-agents`) via standard DSH lifecycle hooks, with built-in English and Chinese (`en` / `zh`) UI localization.
 
 ## Installation
 
-### Standalone bundle in a DSH profile
-
-Install `dsh-turn-rollback` into your DSH profile and add it to `dsh.profile.bundles` in the profile's `package.json`:
+Install `dsh-turn-rollback` in your DSH profile and register it under `dsh.profile.bundles` in the profile's `package.json`:
 
 ```json
 {
   "dependencies": {
-    "dsh-turn-rollback": "^0.1.0"
+    "dsh-turn-rollback": "^0.1.1"
   },
   "dsh": {
     "profile": {
@@ -37,29 +33,45 @@ Install `dsh-turn-rollback` into your DSH profile and add it to `dsh.profile.bun
 }
 ```
 
+## Usage
+
+1. Run your coding session as usual. Turn Rewind captures an initial baseline before Turn 1 and a snapshot after each completed turn.
+2. Click the **Rewind** button in any assistant message's action bar (`conversation.chat.assistant-actions`).
+3. Pick a restore mode:
+   - **Restore conversation & code** *(two-click confirmation)* — Forks the conversation to the end of that turn and restores workspace files.
+   - **Restore conversation only** — Forks the conversation while keeping your current workspace files.
+   - **Restore code only** *(two-click confirmation)* — Restores workspace files while keeping the current conversation intact.
+
 ## Configuration
 
-Override options in your profile's `cordis.patch.yml`:
+Customize plugin options in your profile's `cordis.patch.yml`:
 
 ```yaml
 - id: turn-rollback
   config:
     enabled: true
-    # Optional custom storage directory for Shadow Git repositories
+    # Optional custom directory for Shadow Git snapshot storage
     # storageDir: /path/to/storage
 ```
 
-## HTTP Endpoints
+## Notes & Limitations
 
-Mounted on DSH's authenticated `ctx.connection.fetch` router:
+- Edits inside nested Git repositories or submodules are skipped rather than tracked in the outer workspace snapshot.
+- If a turn modifies `.gitignore` to newly ignore a file that already exists on disk, restoring across that `.gitignore` transition fails safely instead of overwriting the newly ignored file.
 
-- `GET /api/dsh-turn-rollback/checkpoints?sessionId=<id>` — Lists per-turn rewind metadata (`turn`, `messageId`, `isLatestTurn`, `isCurrentCode`, `canRollback`, `rewindAtSeq`, `canRewindConversation`, `nextUserPrompt`).
-- `POST /api/dsh-turn-rollback/restore` — Body `{ "sessionId": "<id>", "turn": 1 }`; restores the workspace to the post-turn snapshot (`turn[N].after`).
+## HTTP API
 
-## Testing
+Exposed on DSH's authenticated `ctx.connection.fetch` router:
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/api/dsh-turn-rollback/checkpoints?sessionId=<id>` | Returns per-turn rewind metadata (`turn`, `messageId`, `isLatestTurn`, `isCurrentCode`, `canRollback`, `rewindAtSeq`, `canRewindConversation`, `nextUserPrompt`). |
+| `POST` | `/api/dsh-turn-rollback/restore` | Restores workspace files to `turn[N].after` with JSON body `{ "sessionId": "<id>", "turn": 1 }`. |
+
+## Development & Testing
 
 ```bash
-# Pure Node Shadow Git checkpoint unit tests
+# Pure Node unit tests for the Shadow Git checkpoint engine
 node --test tests/checkpoint.test.mjs
 
 # DSH Cordis service & bundle boot tests (against installed DSH runtime)
@@ -70,4 +82,4 @@ ELECTRON_RUN_AS_NODE=1 "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSe
 
 ## License
 
-MIT
+[MIT](./LICENSE)

@@ -1,0 +1,17 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <g transform="translate(1.8 1.8) scale(0.9)">
+    <path d="M10.2 13.4C11.9 9.7 15.6 7.4 19.9 7.8C25 8.3 28.8 12.7 28.5 17.9C28.2 23.2 23.8 27.3 18.5 27.3C14.7 27.3 11.4 25.1 9.8 21.8" stroke="url(#turn-rollback-arc)" stroke-width="3" stroke-linecap="round" />
+    <path d="M9.6 8.3V14.2H15.5" stroke="#5FA7EE" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" />
+    <circle cx="18.5" cy="17.6" r="3.4" fill="url(#turn-rollback-node)" />
+  </g>
+  <defs>
+    <linearGradient id="turn-rollback-arc" x1="10" y1="8" x2="26" y2="27" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#7AC2FF" />
+      <stop offset="1" stop-color="#4A65E8" />
+    </linearGradient>
+    <linearGradient id="turn-rollback-node" x1="15" y1="14" x2="22" y2="21" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#51CFDB" />
+      <stop offset="1" stop-color="#108792" />
+    </linearGradient>
+  </defs>
+</svg>
