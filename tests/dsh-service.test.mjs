@@ -501,3 +501,49 @@ test('TurnRollbackService handles fresh forks, resumed forks (drift guard intact
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('TurnRollbackService exposes autoArchiveSourceOnRewind config via checkpoints endpoint', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-turn-rollback-cfg-'));
+  const workspaceDir = join(root, 'workspace');
+  const storageDir = join(root, 'shadow-storage');
+  try {
+    mkdirSync(workspaceDir, { recursive: true });
+
+    const runWithConfig = async (configOverride, expectedFlag) => {
+      const routes = new Map();
+      const ctx = new Context();
+      await ctx.plugin(SessionStore).await();
+      await ctx.plugin(SessionProjectionRegistry).await();
+      await ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: workspaceDir }).await();
+      ctx.provide('connection', {
+        fetch: {
+          register(route) {
+            routes.set(route.path, route);
+          },
+        },
+      });
+      await ctx.plugin(TurnRollbackService, { enabled: true, storageDir, ...configOverride }).await();
+      try {
+        assert.equal(ctx.turnRollback.config.autoArchiveSourceOnRewind, expectedFlag);
+        const sessionId = SessionId(`cfg-test-${String(expectedFlag)}`);
+        ctx.sessions.create(sessionId, { meta: { cwd: workspaceDir } });
+        const listRoute = routes.get(CHECKPOINTS_LIST_PATH);
+        assert.ok(listRoute, 'checkpoints list route should be registered');
+        const response = await listRoute.fetch(
+          new Request(`http://127.0.0.1${CHECKPOINTS_LIST_PATH}?sessionId=${encodeURIComponent(sessionId)}`),
+        );
+        assert.equal(response.status, 200);
+        const body = await response.json();
+        assert.deepEqual(body.checkpoints, []);
+        assert.deepEqual(body.config, { autoArchiveSourceOnRewind: expectedFlag });
+      } finally {
+        await ctx.fiber.dispose();
+      }
+    };
+
+    await runWithConfig({}, false);
+    await runWithConfig({ autoArchiveSourceOnRewind: true }, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
