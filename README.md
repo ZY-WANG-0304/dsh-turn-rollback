@@ -20,7 +20,7 @@ Install `dsh-turn-rollback` in your DSH profile and register it under `dsh.profi
 ```json
 {
   "dependencies": {
-    "dsh-turn-rollback": "^0.1.1"
+    "dsh-turn-rollback": "^0.2.0"
   },
   "dsh": {
     "profile": {
