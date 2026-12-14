@@ -506,7 +506,9 @@ window.__ModuleLoader__.load({
         });
       }
 
-      if (canRewindConversation && !canRollbackCode && turnNumber) {
+      // Only claim the code already sits at this Turn's state; a Turn captured in
+      // another workspace reports neither a code action nor that reassurance.
+      if (canRewindConversation && !canRollbackCode && checkpoint?.isCurrentCode && turnNumber) {
         menuItems.push({ type: 'separator', id: 'turn-code-synced-sep' });
         menuItems.push({
           type: 'label',

@@ -94,6 +94,18 @@ function canonicalLockKey(cwd) {
   }
 }
 
+/**
+ * Whether two recorded workspace directories denote the same Shadow Git bucket.
+ * A plugin record written before `cwd` was stored carries none, so an unknown
+ * side is treated as "same" and never suppresses an otherwise valid rollback.
+ * @param {string | null | undefined} first
+ * @param {string | null | undefined} second
+ */
+function sameWorkspaceDirectory(first, second) {
+  if (!first || !second) return true;
+  return canonicalLockKey(first) === canonicalLockKey(second);
+}
+
 function hasNonEmptyTextBlock(message) {
   const blocks = message?.content;
   if (!Array.isArray(blocks)) return false;
@@ -128,9 +140,12 @@ function extractUserPromptText(message) {
  *   - `currentBaseline` is the snapshot of the latest chronological checkpoint
  *     record whose `phase` is `'after'` or `'restored'`.
  *   - `isLatestTurn` is true iff `turn === maxCompletedTurn`.
- *   - `isCurrentCode` is true iff `entry.after` matches `currentBaseline`.
- *   - `canRollback` is true iff `entry.after` exists, `currentBaseline` exists,
- *     and `!sameSnapshot(entry.after, currentBaseline)`.
+ *   - `isCurrentCode` is true iff `entry.after` matches `currentBaseline` inside the
+ *     same workspace directory.
+ *   - `canRollback` is true iff `entry.after` exists, `currentBaseline` exists, both
+ *     were captured in the same workspace directory, and
+ *     `!sameSnapshot(entry.after, currentBaseline)`. A Turn captured in a directory
+ *     the Session has since left stays restorable as conversation only.
  *   - `canRewindConversation` is true iff `!isLatestTurn && typeof rewindAtSeq === 'number'`.
  * @param {any} session
  */
@@ -140,10 +155,12 @@ export function readSessionCheckpointsState(session) {
   const turnEndSeqByTurn = new Map();
   const turnAfterSeqByTurn = new Map();
   const postEndCutoffSeqByTurn = new Map();
+  const afterCwdByTurn = new Map();
   const seenTurns = new Set();
   /** @type {Array<{ seq: number; prompt: string | null }>} */
   const realUserMessages = [];
   let currentBaseline = null;
+  let currentBaselineCwd = null;
   let maxCompletedTurn = null;
   let pendingAfterTurn = null;
 
@@ -222,7 +239,12 @@ export function readSessionCheckpointsState(session) {
         seenTurns.add(data.turn);
         const entry = byTurn.get(data.turn) || { turn: data.turn, cwd: data.cwd };
         entry[data.phase] = data.snapshot;
-        if (data.cwd) entry.cwd = data.cwd;
+        if (data.cwd) {
+          entry.cwd = data.cwd;
+          // The bucket of `entry.after` is what a code restore targets, so keep it
+          // apart from `entry.cwd`, which any later `restored` record may overwrite.
+          if (data.phase === 'after') afterCwdByTurn.set(data.turn, data.cwd);
+        }
         byTurn.set(data.turn, entry);
         if (data.phase === 'after' && typeof event.seq === 'number') {
           const turnEndSeq = turnEndSeqByTurn.get(data.turn);
@@ -241,6 +263,7 @@ export function readSessionCheckpointsState(session) {
       }
       if ((data.phase === 'after' || data.phase === 'restored') && data.snapshot) {
         currentBaseline = data.snapshot;
+        currentBaselineCwd = data.cwd ?? null;
       }
     }
   }
@@ -270,11 +293,27 @@ export function readSessionCheckpointsState(session) {
           : null;
     const messageId = closingMessageIdByTurn.get(turn) ?? null;
     const isLatestTurn = maxCompletedTurn !== null && turn === maxCompletedTurn;
+    // A Turn is only restorable inside the workspace it was captured in: DSH
+    // 0.2.2-rc.4 made `sandboxPolicy.resolve({ session }).workspaceRoot` follow the
+    // Session's current working directory, so a Session that entered a worktree
+    // mid-run keeps its earlier Turns in another Shadow Git bucket. Offering a code
+    // restore there would rewrite a checkout the Session no longer works in, and the
+    // drift guard would reject it with a misleading "changed externally" error.
+    const sameWorkspaceAsBaseline = sameWorkspaceDirectory(
+      afterCwdByTurn.get(turn) ?? existing.cwd ?? null,
+      currentBaselineCwd,
+    );
     const isCurrentCode = Boolean(
-      existing.after && currentBaseline && sameSnapshot(existing.after, currentBaseline),
+      existing.after &&
+        currentBaseline &&
+        sameWorkspaceAsBaseline &&
+        sameSnapshot(existing.after, currentBaseline),
     );
     const canRollback = Boolean(
-      existing.after && currentBaseline && !sameSnapshot(existing.after, currentBaseline),
+      existing.after &&
+        currentBaseline &&
+        sameWorkspaceAsBaseline &&
+        !sameSnapshot(existing.after, currentBaseline),
     );
     const canRewindConversation = Boolean(!isLatestTurn && typeof rewindAtSeq === 'number');
     let nextUserPrompt = null;
