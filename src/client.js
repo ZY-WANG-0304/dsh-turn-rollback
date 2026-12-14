@@ -157,7 +157,7 @@ window.__ModuleLoader__.load({
 
     // Shared per-session checkpoints store so all mounted assistant-action buttons
     // stay synchronized when new turns complete or when any turn restores code.
-    /** @type {Map<string, { checkpoints: any[], listeners: Set<(checkpoints: any[]) => void>, inFlight: Promise<any[]> | null, timers: Map<number, any> }>} */
+    /** @type {Map<string, { checkpoints: any[], config: { autoArchiveSourceOnRewind: boolean }, listeners: Set<(snapshot: { checkpoints: any[], config: { autoArchiveSourceOnRewind: boolean } }) => void>, inFlight: Promise<any[]> | null, timers: Map<number, any> }>} */
     const sessionCheckpointStores = new Map();
 
     function getSessionStore(sessionId) {
@@ -165,6 +165,7 @@ window.__ModuleLoader__.load({
       if (!store) {
         store = {
           checkpoints: [],
+          config: { autoArchiveSourceOnRewind: false },
           listeners: new Set(),
           inFlight: null,
           timers: new Map(),
@@ -186,9 +187,13 @@ window.__ModuleLoader__.load({
         .then((payload) => {
           if (payload && Array.isArray(payload.checkpoints)) {
             store.checkpoints = payload.checkpoints;
+            store.config = {
+              autoArchiveSourceOnRewind: Boolean(payload.config?.autoArchiveSourceOnRewind),
+            };
+            const snapshot = { checkpoints: store.checkpoints, config: store.config };
             for (const listener of store.listeners) {
               try {
-                listener(store.checkpoints);
+                listener(snapshot);
               } catch {}
             }
           }
@@ -223,7 +228,7 @@ window.__ModuleLoader__.load({
       const store = getSessionStore(sessionId);
       store.listeners.add(listener);
       if (store.checkpoints.length > 0) {
-        listener(store.checkpoints);
+        listener({ checkpoints: store.checkpoints, config: store.config });
       }
       return () => {
         store.listeners.delete(listener);
@@ -242,6 +247,7 @@ window.__ModuleLoader__.load({
       const canForkApi = Boolean(props.canForkApi);
       const translate = props.t;
       const [checkpoint, setCheckpoint] = React.useState(null);
+      const [pluginConfig, setPluginConfig] = React.useState({ autoArchiveSourceOnRewind: false });
       const [open, setOpen] = React.useState(false);
       const [confirmAction, setConfirmAction] = React.useState(null);
       const [state, setState] = React.useState({ loading: false, statusKey: '', error: '' });
@@ -276,9 +282,12 @@ window.__ModuleLoader__.load({
           setState((prev) => (prev.error || prev.statusKey ? { ...prev, statusKey: '', error: '' } : prev));
           return undefined;
         }
-        const unsubscribe = subscribeSessionCheckpoints(sessionId, (checkpoints) => {
+        const unsubscribe = subscribeSessionCheckpoints(sessionId, ({ checkpoints, config }) => {
           const match = checkpoints.find((entry) => entry.messageId === messageId) || null;
           setCheckpoint(match);
+          if (config) {
+            setPluginConfig(config);
+          }
           if (match) {
             setState((prev) => {
               const clearStatus = Boolean(prev.statusKey && (match.canRollback || !match.isCurrentCode));
@@ -331,7 +340,9 @@ window.__ModuleLoader__.load({
         if (typeof forkAndOpen !== 'function' || typeof checkpoint?.rewindAtSeq !== 'number') {
           throw new Error(translate('error.forkUnavailable'));
         }
-        await forkAndOpen(checkpoint.rewindAtSeq, checkpoint.nextUserPrompt ?? null);
+        await forkAndOpen(checkpoint.rewindAtSeq, checkpoint.nextUserPrompt ?? null, {
+          autoArchiveSource: Boolean(pluginConfig?.autoArchiveSourceOnRewind),
+        });
       };
 
       const executeAction = async (actionId) => {
@@ -487,6 +498,7 @@ window.__ModuleLoader__.load({
         slots: { required: true },
         locale: { required: true },
         sessions: { required: false },
+        workspaces: { required: false },
         uiWorkspace: { required: false },
         conversation: { required: false },
       },
@@ -504,6 +516,7 @@ window.__ModuleLoader__.load({
               locale: LOCALE_NS,
               inject: (sessionId) => {
                 const sessions = ctx.get?.('sessions') ?? ctx.sessions;
+                const workspaces = ctx.get?.('workspaces') ?? ctx.workspaces;
                 const uiWorkspace = ctx.get?.('uiWorkspace') ?? ctx.uiWorkspace;
                 const conversation = ctx.get?.('conversation') ?? ctx.conversation;
                 const canForkApi = typeof sessions?.fork === 'function';
@@ -511,7 +524,7 @@ window.__ModuleLoader__.load({
                   sessionId,
                   canForkApi,
                   forkAndOpen: canForkApi
-                    ? async (atSeq, prefillPrompt) => {
+                    ? async (atSeq, prefillPrompt, options = {}) => {
                         const childId = await sessions.fork({
                           sessionId,
                           atSeq,
@@ -519,6 +532,14 @@ window.__ModuleLoader__.load({
                         });
                         if (typeof uiWorkspace?.openSession === 'function') {
                           uiWorkspace.openSession(childId);
+                        }
+                        if (
+                          options?.autoArchiveSource &&
+                          typeof workspaces?.archiveSession === 'function'
+                        ) {
+                          void Promise.resolve(workspaces.archiveSession(sessionId)).catch((error) => {
+                            console.warn('[dsh-turn-rollback] failed to auto-archive source session:', error);
+                          });
                         }
                         if (
                           typeof prefillPrompt === 'string' &&

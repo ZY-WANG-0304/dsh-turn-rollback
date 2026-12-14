@@ -2,5 +2,19 @@
   "meta": {
     "title": "按轮回溯",
     "description": "使用隔离 Shadow Git 自动采集每轮工作区快照，在助手消息操作栏提供恢复到该轮结束时的会话与代码回溯菜单（支持普通目录、双向代码切换与输入框草稿回填）。"
+  },
+  "config": {
+    "enabled": {
+      "label": "启用按轮回溯",
+      "description": "自动采集每轮 Shadow Git 工作区快照，并在助手消息操作栏显示回溯菜单。"
+    },
+    "autoArchiveSourceOnRewind": {
+      "label": "回溯后自动归档原会话",
+      "description": "当恢复会话并 fork 出新会话后，自动将 fork 前的原会话归档。"
+    },
+    "storageDir": {
+      "label": "Shadow Git 存储目录",
+      "description": "可选的自定义 Shadow Git 快照仓库存储目录（默认使用 ~/.dsh/turn-rollback/shadow-repos）。"
+    }
   }
 }
