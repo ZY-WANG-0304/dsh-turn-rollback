@@ -76,7 +76,12 @@ Exposed on DSH's authenticated `ctx.connection.fetch` router:
 # Pure Node unit tests for the Shadow Git checkpoint engine
 node --test tests/checkpoint.test.mjs
 
-# DSH Cordis service & bundle boot tests (against installed DSH runtime)
+# DSH Cordis service, bundle boot and Session-data integration tests.
+# DSH_MODULES_DIR must point at a DSH 0.3.0 runtime's node_modules
+# (defaults to the macOS app bundle below).
+DSH_MODULES_DIR=/path/to/dsh/node_modules npm run test:integration
+
+# Against the installed DeepSeek Harness.app instead:
 ELECTRON_RUN_AS_NODE=1 "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness" \
   --import ./tests/register-dsh-loader.mjs \
   --test tests/dsh-service.test.mjs tests/bundle-boot.test.mjs

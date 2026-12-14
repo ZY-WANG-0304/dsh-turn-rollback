@@ -9,19 +9,37 @@ import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import LlmRuntime, { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm';
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy';
-import SessionStore, { SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session';
-import { buildForkSeed } from '@deepseek-ai/dsh-session/fork';
+import SessionStore from '@deepseek-ai/dsh-session-store';
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted';
+import { SessionId, SessionLogOffset, buildForkSeed } from '@deepseek-ai/dsh-session';
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPromptRegistry from '@deepseek-ai/dsh-system-prompt';
 import ToolRegistry from '@deepseek-ai/dsh-tools';
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native';
 import TurnRollbackService, {
   CHECKPOINT_RECORD_TYPE,
   CHECKPOINTS_LIST_PATH,
   CHECKPOINT_RESTORE_PATH,
   readSessionCheckpoints,
+  loadSessionRecordApi,
+  checkpointRecordOf,
+  SESSION_RECORD_MODULES,
 } from '../src/index.mjs';
+
+/**
+ * DSH 0.3.0: session construction consumes writable Session data. A prepared
+ * Session is store-owned but read-only until it is entered and announced, so
+ * tests publish it through the same lifecycle AgentLoop uses.
+ * @param {any} ctx
+ * @param {any} sessionId
+ * @param {{ cwd: string }} meta
+ */
+async function createPublishedSession(ctx, sessionId, meta) {
+  const session = ctx.sessions.prepare(await ctx.sessionData.create(sessionId, meta), { mode: 'create' });
+  ctx.sessions.enter(session);
+  ctx.sessions.announce(session);
+  return session;
+}
 
 test('TurnRollbackService uses unified restore-to-after-turn-N semantics with bidirectional code restore and ignored-file safety', async () => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-turn-rollback-svc-'));
@@ -46,12 +64,13 @@ test('TurnRollbackService uses unified restore-to-after-turn-N semantics with bi
 
     const ctx = new Context();
     await ctx.plugin(SessionStore).await();
+    await ctx.plugin(PersistedSessionDataService).await();
     await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: repoDir }).await();
     await ctx.plugin(TurnRollbackService, { enabled: true, storageDir }).await();
     try {
       const sessionId = SessionId('rollback-standalone-1');
-      const session = ctx.sessions.create(sessionId, { meta: { cwd: repoDir } });
+      const session = await createPublishedSession(ctx, sessionId, { cwd: repoDir });
 
       // Turn 1: modifies app.js -> v = 2
       session.append('turn/start', { turn: 1 });
@@ -253,12 +272,13 @@ test('TurnRollbackService synchronizes pre-turn capture via agent/pre-step water
 
     const ctx = new Context();
     await ctx.plugin(SessionStore).await();
+    await ctx.plugin(PersistedSessionDataService).await();
     await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: workspaceDir }).await();
     await ctx.plugin(TurnRollbackService, { enabled: true, storageDir }).await();
     try {
       const sessionId = SessionId('rollback-prestep-1');
-      const session = ctx.sessions.create(sessionId, { meta: { cwd: workspaceDir } });
+      const session = await createPublishedSession(ctx, sessionId, { cwd: workspaceDir });
       const fakeAgent = { id: sessionId, session };
       const controller = new AbortController();
 
@@ -343,14 +363,16 @@ test('TurnRollbackService handles fresh forks, resumed forks (drift guard intact
 
     const ctx = new Context();
     await ctx.plugin(SessionStore).await();
-    await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(JsonlPersistence, { root: sessionsDir }).await();
+    await ctx.plugin(PersistedSessionDataService).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(LlmRuntime).await();
     await ctx.plugin(SystemPromptRegistry, { personaPrefix: 'Test' }).await();
     await ctx.plugin(ToolRegistry).await();
-    await ctx.plugin(NativeToolExecutor).await();
     await ctx.plugin(AgentRegistry).await();
-    await ctx.plugin(AgentLoop, { agents: [] }).await();
+    // 0.3.0 ignores the deprecated `agents` startup config; agents are created
+    // through `ctx.agents` and need the persisted Session-data provider mounted.
+    await ctx.plugin(AgentLoop).await();
     await ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: workspaceDir }).await();
     await ctx.plugin(TurnRollbackService, { enabled: true, storageDir }).await();
     try {
@@ -368,7 +390,7 @@ test('TurnRollbackService handles fresh forks, resumed forks (drift guard intact
       };
 
       const parentId = SessionId('fork-parent-1');
-      const parent = ctx.sessions.create(parentId, { meta: { cwd: workspaceDir } });
+      const parent = await createPublishedSession(ctx, parentId, { cwd: workspaceDir });
 
       // Turn 1: v0 -> v1
       parent.append('turn/start', { turn: 1 });
@@ -513,6 +535,7 @@ test('TurnRollbackService exposes autoArchiveSourceOnRewind config via checkpoin
       const routes = new Map();
       const ctx = new Context();
       await ctx.plugin(SessionStore).await();
+      await ctx.plugin(PersistedSessionDataService).await();
       await ctx.plugin(SessionProjectionRegistry).await();
       await ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: workspaceDir }).await();
       ctx.provide('connection', {
@@ -526,7 +549,7 @@ test('TurnRollbackService exposes autoArchiveSourceOnRewind config via checkpoin
       try {
         assert.equal(ctx.turnRollback.config.autoArchiveSourceOnRewind, expectedFlag);
         const sessionId = SessionId(`cfg-test-${String(expectedFlag)}`);
-        ctx.sessions.create(sessionId, { meta: { cwd: workspaceDir } });
+        await createPublishedSession(ctx, sessionId, { cwd: workspaceDir });
         const listRoute = routes.get(CHECKPOINTS_LIST_PATH);
         assert.ok(listRoute, 'checkpoints list route should be registered');
         const response = await listRoute.fetch(
@@ -544,6 +567,121 @@ test('TurnRollbackService exposes autoArchiveSourceOnRewind config via checkpoin
     await runWithConfig({}, false);
     await runWithConfig({ autoArchiveSourceOnRewind: true }, true);
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('session record API is resolved dynamically and the local reader matches DSH plugin records', async () => {
+  const { appendPluginRecord, pluginRecordOf } = await import('@deepseek-ai/dsh-session-store');
+
+  // 1. The write API resolves without a static import, and a miss reports why.
+  const resolved = await loadSessionRecordApi();
+  assert.equal(resolved.specifier, SESSION_RECORD_MODULES[0]);
+  assert.equal(typeof resolved.appendPluginRecord, 'function');
+  const missing = await loadSessionRecordApi(['@deepseek-ai/definitely-not-installed']);
+  assert.match(missing.error, /definitely-not-installed/);
+
+  // 2. Mirroring a record keeps the read path independent of the helper's home.
+  const root = mkdtempSync(join(tmpdir(), 'dsh-turn-rollback-records-'));
+  const workspaceDir = join(root, 'workspace');
+  try {
+    mkdirSync(workspaceDir, { recursive: true });
+    const ctx = new Context();
+    await ctx.plugin(SessionStore).await();
+    await ctx.plugin(PersistedSessionDataService).await();
+    await ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: workspaceDir }).await();
+    await ctx.plugin(TurnRollbackService, { enabled: true, storageDir: join(root, 'shadow-storage') }).await();
+    try {
+      assert.equal(ctx.turnRollback.diagnostics.available, true);
+      assert.equal(ctx.turnRollback.diagnostics.recordModule, SESSION_RECORD_MODULES[0]);
+
+      const sessionId = SessionId('records-1');
+      const session = await createPublishedSession(ctx, sessionId, { cwd: workspaceDir });
+      const seq = appendPluginRecord(session, CHECKPOINT_RECORD_TYPE, {
+        turn: 1,
+        phase: 'after',
+        cwd: workspaceDir,
+        snapshot: { tree: 'tree-a', files: {} },
+      });
+      const event = session.snapshotEvents().find((entry) => entry.seq === seq);
+      assert.deepEqual(
+        checkpointRecordOf(event),
+        pluginRecordOf(event),
+        'local reader must agree with the DSH helper it replaced',
+      );
+
+      // 3. The canary reports a record the reader cannot index back to a turn.
+      ctx.turnRollback.appendCheckpoint(session, {
+        phase: 'after',
+        cwd: workspaceDir,
+        snapshot: { tree: 'tree-b', files: {} },
+      });
+      // Turn 2 has no checkpoint at all, which is what a shape change looks like.
+      ctx.turnRollback.verifyTurnCaptured(session, 2);
+      let warnings = ctx.turnRollback.diagnosticsView().warnings;
+      assert.equal(warnings.length, 1);
+      assert.equal(warnings[0].kind, 'turn-2');
+      assert.match(warnings[0].message, /no readable checkpoint/);
+
+      // 4. A malformed turn event shape is reported instead of silently ignored.
+      ctx.turnRollback.handleSessionEvent(session, { type: 'turn/end', seq: 999, data: {} });
+      warnings = ctx.turnRollback.diagnosticsView().warnings;
+      assert.equal(warnings.length, 2);
+      assert.equal(warnings[1].kind, 'turn-end-shape');
+
+      // 5. The route payload carries the same health so a break is visible.
+      assert.equal(ctx.turnRollback.diagnosticsView().available, true);
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('service disables itself with a visible reason when the plugin-record API is missing', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-turn-rollback-disabled-'));
+  const workspaceDir = join(root, 'workspace');
+  // Simulate a DSH build that moved the record API again: no candidate resolves.
+  const savedCandidates = SESSION_RECORD_MODULES.splice(0, SESSION_RECORD_MODULES.length);
+  try {
+    mkdirSync(workspaceDir, { recursive: true });
+    const routes = new Map();
+    const ctx = new Context();
+    await ctx.plugin(SessionStore).await();
+    await ctx.plugin(PersistedSessionDataService).await();
+    await ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: workspaceDir }).await();
+    ctx.provide('connection', {
+      fetch: {
+        register(route) {
+          routes.set(route.path, route);
+        },
+      },
+    });
+    await ctx.plugin(TurnRollbackService, { enabled: true, storageDir: join(root, 'shadow-storage') }).await();
+    try {
+      // The plugin stays mounted (DSH keeps running) but says why it does nothing.
+      assert.equal(ctx.turnRollback.diagnostics.available, false);
+      assert.match(ctx.turnRollback.diagnostics.reason, /plugin-record API unavailable/);
+
+      const listRoute = routes.get(CHECKPOINTS_LIST_PATH);
+      assert.ok(listRoute, 'routes still register so the browser half can explain itself');
+      const sessionId = SessionId('disabled-1');
+      const response = await listRoute.fetch(
+        new Request(`http://127.0.0.1${CHECKPOINTS_LIST_PATH}?sessionId=${encodeURIComponent(sessionId)}`),
+      );
+      const body = await response.json();
+      assert.deepEqual(body.checkpoints, []);
+      assert.equal(body.diagnostics.available, false);
+      assert.match(body.diagnostics.reason, /unavailable/i);
+
+      // Restoration refuses before touching the working tree.
+      await assert.rejects(() => ctx.turnRollback.rollbackTurn(sessionId, 1), /unavailable/i);
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
+    SESSION_RECORD_MODULES.push(...savedCandidates);
     rmSync(root, { recursive: true, force: true });
   }
 });

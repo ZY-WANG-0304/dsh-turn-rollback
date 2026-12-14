@@ -20,7 +20,6 @@ import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Service } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
-import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session';
 import {
   captureSnapshot,
   isSnapshotableDirectory,
@@ -31,6 +30,59 @@ import {
 export const CHECKPOINT_RECORD_TYPE = 'plugin:dsh-turn-rollback/checkpoint';
 export const CHECKPOINTS_LIST_PATH = '/api/dsh-turn-rollback/checkpoints';
 export const CHECKPOINT_RESTORE_PATH = '/api/dsh-turn-rollback/restore';
+
+/**
+ * Candidate packages that export `appendPluginRecord`, in preference order.
+ *
+ * DSH moved this API from `@deepseek-ai/dsh-session` to
+ * `@deepseek-ai/dsh-session-store` in 0.3.0, so a static import breaks the whole
+ * entry at module-instantiation time (the `SyntaxError` never reaches our code).
+ * The write API is therefore resolved at `Service.init` instead: a future move
+ * downgrades to a logged, self-disabled plugin rather than a failed entry.
+ *
+ * Add the new home here when DSH moves it again.
+ */
+export const SESSION_RECORD_MODULES = [
+  '@deepseek-ai/dsh-session-store',
+  // 0.2.x location; only reachable on an exempted old profile.
+  '@deepseek-ai/dsh-session',
+];
+
+/**
+ * Resolve the plugin-record writer without a static import.
+ * @param {readonly string[]} candidates - package specifiers to try, in order.
+ * @returns {Promise<{ appendPluginRecord?: (session: any, type: string, data: any) => number, specifier?: string, error?: string }>}
+ */
+export async function loadSessionRecordApi(candidates = SESSION_RECORD_MODULES) {
+  const tried = [];
+  for (const specifier of candidates) {
+    try {
+      const mod = await import(specifier);
+      if (typeof mod.appendPluginRecord === 'function') {
+        return { appendPluginRecord: mod.appendPluginRecord, specifier };
+      }
+      tried.push(`${specifier}: no appendPluginRecord export`);
+    } catch (error) {
+      tried.push(`${specifier}: ${error?.code || error?.message || 'unavailable'}`);
+    }
+  }
+  return { error: tried.join('; ') };
+}
+
+/**
+ * Read one committed checkpoint record.
+ *
+ * DSH's own `pluginRecordOf` decides the same two facts: the event is an
+ * ignorable plugin record, and its type is the one we own. Because the type is
+ * our constant, this local reader is equivalent — and it keeps the read path
+ * working even when DSH relocates the read helper again.
+ * @param {any} event
+ */
+export function checkpointRecordOf(event) {
+  if (!event || event.ignorable !== true) return null;
+  if (event.type !== CHECKPOINT_RECORD_TYPE) return null;
+  return { type: event.type, seq: event.seq, time: event.time, data: event.data };
+}
 
 function canonicalLockKey(cwd) {
   if (!cwd) return '';
@@ -155,7 +207,7 @@ export function readSessionCheckpointsState(session) {
       }
       continue;
     }
-    const record = pluginRecordOf(event);
+    const record = checkpointRecordOf(event);
     if (!record || record.type !== CHECKPOINT_RECORD_TYPE) {
       if (pendingAfterTurn !== null && typeof event.seq === 'number') {
         postEndCutoffSeqByTurn.set(pendingAfterTurn, event.seq);
@@ -271,6 +323,101 @@ export class TurnRollbackService extends Service {
     this.workspaceLocks = new Map();
     /** @type {Set<string>} */
     this.turnOneBeforeCaptured = new Set();
+    /** @type {{ appendPluginRecord: Function, specifier: string } | null} */
+    this.recordApi = null;
+    /**
+     * Operator-facing health of this plugin, served with the checkpoints payload
+     * and logged once per problem. A DSH change that makes checkpointing silently
+     * impossible must be visible, not inferred from an empty menu.
+     */
+    this.diagnostics = {
+      available: false,
+      reason: 'not initialized',
+      recordModule: null,
+      checkpointsWritten: 0,
+      warnings: [],
+    };
+    /** @type {Set<string>} */
+    this.warnedKeys = new Set();
+  }
+
+  /**
+   * Record one checkpoint through the resolved write API.
+   *
+   * This is the one place that writes plugin records, so it also carries the
+   * semantic canary: a write that throws on a *live* session, or one the reader
+   * cannot see afterwards, means DSH changed record semantics and checkpointing
+   * is silently dead. Both cases are logged once instead of being swallowed.
+   * @param {any} session
+   * @param {any} payload
+   * @returns {number}
+   */
+  appendCheckpoint(session, payload) {
+    if (!this.recordApi) {
+      throw new Error('plugin-record API is unavailable; turn-rollback is disabled');
+    }
+    const seq = this.recordApi.appendPluginRecord(session, CHECKPOINT_RECORD_TYPE, payload);
+    this.diagnostics.checkpointsWritten += 1;
+    const events = session.snapshotEvents?.() ?? [];
+    const visible = events.some(
+      (event) => event.seq === seq && checkpointRecordOf(event) !== null,
+    );
+    if (!visible) {
+      this.warnOnce(
+        session,
+        'invisible',
+        `checkpoint for turn ${payload?.turn} was written at seq ${seq} but is not readable as a plugin record; the Session format may have changed`,
+      );
+    }
+    return seq;
+  }
+
+  /**
+   * Distinguish a disposed Session (expected, silent) from a rejected record
+   * (a DSH contract change that would otherwise disable checkpointing silently).
+   * @param {any} session
+   * @param {unknown} error
+   */
+  noteAppendFailure(session, error) {
+    const stillLive = Boolean(session?.id && this.ctx.sessions?.get?.(session.id));
+    if (!stillLive) return;
+    this.warnOnce(
+      session,
+      'append',
+      `checkpoint append failed on a live session: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  /**
+   * Log one diagnostic per session and kind, and keep it for the HTTP payload.
+   * @param {any} session
+   * @param {string} kind
+   * @param {string} message
+   */
+  warnOnce(session, kind, message) {
+    const key = `${session?.id ?? 'unknown'}:${kind}`;
+    if (this.warnedKeys.has(key)) return;
+    this.warnedKeys.add(key);
+    const entry = {
+      kind,
+      sessionId: session?.id ?? null,
+      message,
+      time: new Date().toISOString(),
+    };
+    this.diagnostics.warnings.push(entry);
+    if (this.diagnostics.warnings.length > 20) this.diagnostics.warnings.shift();
+    this.ctx.logger?.warn(`turn-rollback[${session?.id ?? '?'}]: ${message}`);
+  }
+
+  /** Compact health snapshot served with the checkpoints payload. */
+  diagnosticsView() {
+    return {
+      available: this.diagnostics.available,
+      reason: this.diagnostics.reason,
+      recordModule: this.diagnostics.recordModule,
+      checkpointsWritten: this.diagnostics.checkpointsWritten,
+      warnings: this.diagnostics.warnings.slice(-5),
+    };
   }
 
   enqueue(sessionId, task) {
@@ -354,34 +501,61 @@ export class TurnRollbackService extends Service {
       storageDir: this.config.storageDir,
     });
     try {
-      appendPluginRecord(session, CHECKPOINT_RECORD_TYPE, {
+      this.appendCheckpoint(session, {
         turn: 1,
         phase: 'before',
         cwd,
         snapshot,
       });
       this.turnOneBeforeCaptured.add(session.id);
-    } catch {
-      // Session may have been disposed before async git finished
+    } catch (error) {
+      this.noteAppendFailure(session, error);
     }
   }
 
+  /**
+   * @param {any} session
+   * @param {number} turn
+   * @returns {Promise<'recorded' | 'skipped' | 'failed'>} outcome for the canary
+   */
   async captureAfterTurn(session, turn) {
     const cwd = this.resolveCwd(session);
-    if (!(await isSnapshotableDirectory(cwd))) return;
+    // A workspace the plugin deliberately does not snapshot (no Git, or a
+    // directory it may not read) must not read as a contract failure.
+    if (!(await isSnapshotableDirectory(cwd))) return 'skipped';
     const snapshot = await captureSnapshot(cwd, {
       storageDir: this.config.storageDir,
     });
     try {
-      appendPluginRecord(session, CHECKPOINT_RECORD_TYPE, {
+      this.appendCheckpoint(session, {
         turn,
         phase: 'after',
         cwd,
         snapshot,
       });
-    } catch {
-      // Session disposed
+      return 'recorded';
+    } catch (error) {
+      this.noteAppendFailure(session, error);
+      return 'failed';
     }
+  }
+
+  /**
+   * Post-hoc canary: after a snapshot was taken, the turn must be readable from
+   * the log. A DSH event-shape or record-format change would otherwise leave the
+   * plugin writing records nobody can find — silent exactly where this plugin's
+   * whole value lives.
+   * @param {any} session
+   * @param {number} turn
+   */
+  verifyTurnCaptured(session, turn) {
+    const entry = readSessionCheckpointsState(session).entries.find((item) => item.turn === turn);
+    if (entry?.after) return;
+    this.warnOnce(
+      session,
+      `turn-${turn}`,
+      `turn ${turn} ended and a snapshot was taken, but no readable checkpoint was recorded for it; the Session event or record format may have changed`,
+    );
   }
 
   /**
@@ -408,22 +582,22 @@ export class TurnRollbackService extends Service {
 
     try {
       if (missingBoundaryAfter) {
-        appendPluginRecord(session, CHECKPOINT_RECORD_TYPE, {
+        this.appendCheckpoint(session, {
           turn: maxCompletedTurn,
           phase: 'after',
           cwd,
           snapshot: liveSnapshot,
         });
       } else if (!currentBaseline || !sameSnapshot(currentBaseline, liveSnapshot)) {
-        appendPluginRecord(session, CHECKPOINT_RECORD_TYPE, {
+        this.appendCheckpoint(session, {
           turn: 0,
           phase: 'restored',
           cwd,
           snapshot: liveSnapshot,
         });
       }
-    } catch {
-      // Session disposed before async git finished
+    } catch (error) {
+      this.noteAppendFailure(session, error);
     }
   }
 
@@ -457,6 +631,9 @@ export class TurnRollbackService extends Service {
    */
   async rollbackTurn(sessionId, turn) {
     return this.enqueueExclusive(sessionId, async () => {
+      if (!this.recordApi) {
+        throw new Error(`turn-rollback is unavailable: ${this.diagnostics.reason}`);
+      }
       const session = this.ctx.sessions.get(sessionId);
       if (!session) throw new Error(`Session "${sessionId}" is not active.`);
       const agent = this.ctx.get?.('agents')?.get(sessionId);
@@ -476,7 +653,7 @@ export class TurnRollbackService extends Service {
         await restoreSnapshot(cwd, currentBaseline, targetEntry.after, {
           storageDir: this.config.storageDir,
         });
-        appendPluginRecord(session, CHECKPOINT_RECORD_TYPE, {
+        this.appendCheckpoint(session, {
           turn,
           phase: 'restored',
           cwd,
@@ -488,7 +665,28 @@ export class TurnRollbackService extends Service {
   }
 
   async [Service.init]() {
-    if (!this.config.enabled) return;
+    if (!this.config.enabled) {
+      this.diagnostics.reason = 'disabled by configuration';
+      return;
+    }
+
+    // Resolve the record writer before binding anything: a DSH release that
+    // relocates it must degrade to a logged, self-disabled plugin instead of a
+    // failed entry (a static import fails before any of this code can run).
+    const loaded = await loadSessionRecordApi();
+    if (loaded.error !== undefined) {
+      this.diagnostics.available = false;
+      this.diagnostics.reason = `plugin-record API unavailable (${loaded.error})`;
+      this.ctx.logger?.warn(`turn-rollback: disabled — ${this.diagnostics.reason}`);
+      // Still serve the routes so the browser half reports the reason instead of
+      // rendering nothing at all.
+      this.registerRoutes();
+      return;
+    }
+    this.recordApi = loaded;
+    this.diagnostics.available = true;
+    this.diagnostics.reason = '';
+    this.diagnostics.recordModule = loaded.specifier ?? null;
 
     // Use DSH's serial `agent/created` event (`source === 'startup'` for fresh
     // creates including forks vs `source === 'resume'` for persisted loads) so
@@ -501,17 +699,7 @@ export class TurnRollbackService extends Service {
       }
     });
 
-    this.ctx.on('session/event', (session, event) => {
-      if (event.type === 'turn/start') {
-        const turn = event.data.turn;
-        if (turn === 1) {
-          void this.enqueue(session.id, () => this.captureInitialBeforeTurn(session));
-        }
-      } else if (event.type === 'turn/end') {
-        const turn = event.data.turn;
-        void this.enqueue(session.id, () => this.captureAfterTurn(session, turn));
-      }
-    });
+    this.ctx.on('session/event', (session, event) => this.handleSessionEvent(session, event));
 
     // Synchronize via DSH's standard `agent/pre-step` waterfall hook:
     // - Turn 1: ensure the initial `before` baseline finishes before step 1 runs.
@@ -533,6 +721,56 @@ export class TurnRollbackService extends Service {
       this.turnOneBeforeCaptured.delete(session.id);
     });
 
+    this.registerRoutes();
+  }
+
+  /**
+   * React to one committed Session event.
+   *
+   * Kept off the event bus so the shapes it depends on are testable, and so a
+   * payload change is reported by `warnOnce` instead of silently indexing
+   * undefined turns.
+   * @param {any} session
+   * @param {any} event
+   */
+  handleSessionEvent(session, event) {
+    if (event?.type === 'turn/start') {
+      const turn = event.data?.turn;
+      if (typeof turn !== 'number') {
+        this.warnOnce(
+          session,
+          'turn-start-shape',
+          'turn/start carried no numeric turn; the baseline capture cannot be indexed',
+        );
+        return;
+      }
+      if (turn === 1) {
+        void this.enqueue(session.id, () => this.captureInitialBeforeTurn(session));
+      }
+      return;
+    }
+    if (event?.type === 'turn/end') {
+      const turn = event.data?.turn;
+      if (typeof turn !== 'number') {
+        this.warnOnce(
+          session,
+          'turn-end-shape',
+          'turn/end carried no numeric turn; the post-turn checkpoint cannot be indexed',
+        );
+        return;
+      }
+      void this.enqueue(session.id, async () => {
+        const outcome = await this.captureAfterTurn(session, turn);
+        if (outcome === 'recorded') this.verifyTurnCaptured(session, turn);
+      });
+    }
+  }
+
+  /**
+   * Serve the read/restore routes. Registered in every state — including a
+   * self-disabled one — so the browser half can explain why nothing is offered.
+   */
+  registerRoutes() {
     this.ctx.inject(['connection'], (connCtx) => {
       connCtx.connection.fetch.register({
         path: CHECKPOINTS_LIST_PATH,
@@ -551,6 +789,7 @@ export class TurnRollbackService extends Service {
               config: {
                 autoArchiveSourceOnRewind: Boolean(this.config.autoArchiveSourceOnRewind),
               },
+              diagnostics: this.diagnosticsView(),
             },
             { headers: { 'cache-control': 'no-store' } },
           );

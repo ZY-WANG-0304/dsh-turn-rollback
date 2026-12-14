@@ -16,7 +16,15 @@ window.__ModuleLoader__.load({
     let Tooltip = null;
     let Menu = null;
     try {
-      const primitives = require('@deepseek-ai/dsh-client-ui-primitives');
+      // DSH 0.3.0 turns the three client packages into `immediately` dynamic
+      // plugins whose recommended specifier is `<package>/client`; the package
+      // root still answers the same exports for already-built plugins.
+      let primitives = null;
+      try {
+        primitives = require('@deepseek-ai/dsh-client-ui-primitives/client');
+      } catch {
+        primitives = require('@deepseek-ai/dsh-client-ui-primitives');
+      }
       if (primitives && typeof primitives.Tooltip === 'function') {
         Tooltip = primitives.Tooltip;
       }
@@ -209,6 +217,9 @@ window.__ModuleLoader__.load({
     // stay synchronized when new turns complete or when any turn restores code.
     /** @type {Map<string, { checkpoints: any[], config: { autoArchiveSourceOnRewind: boolean }, loaded: boolean, listeners: Set<(snapshot: { checkpoints: any[], config: { autoArchiveSourceOnRewind: boolean } }) => void>, inFlight: Promise<any[]> | null, timers: Map<number, any> }>} */
     const sessionCheckpointStores = new Map();
+    // The host half reports why it is disabled (a DSH contract change, a missing
+    // record API). Warn once per page instead of rendering nothing at all.
+    let hostDiagnosticReported = false;
 
     function getSessionStore(sessionId) {
       let store = sessionCheckpointStores.get(sessionId);
@@ -236,6 +247,13 @@ window.__ModuleLoader__.load({
         })
         .then((res) => (res.ok ? res.json() : null))
         .then((payload) => {
+          if (payload?.diagnostics?.available === false && !hostDiagnosticReported) {
+            hostDiagnosticReported = true;
+            console.warn(
+              '[dsh-turn-rollback] disabled on this DSH build:',
+              payload.diagnostics.reason || 'unknown reason',
+            );
+          }
           if (payload && Array.isArray(payload.checkpoints)) {
             store.checkpoints = payload.checkpoints;
             store.config = {
@@ -374,7 +392,9 @@ window.__ModuleLoader__.load({
         typeof checkpoint?.rewindAtSeq === 'number' &&
         canForkApi;
       const turnNumber = checkpoint?.turn;
-      const hasAnyAction = canRollbackCode || canRewindConversation;
+      // Keep the control mounted while an action runs, so DSH 0.3.0's
+      // `data-action-ongoing` row persistence has something to hold visible.
+      const hasAnyAction = canRollbackCode || canRewindConversation || state.loading;
 
       if (!hasAnyAction && !state.statusKey && !state.error) return null;
 
@@ -518,6 +538,9 @@ window.__ModuleLoader__.load({
               'aria-haspopup': Menu ? 'menu' : undefined,
               'aria-expanded': Menu ? open : undefined,
               'data-dsh-turn-rollback-turn': String(turnNumber),
+              // DSH 0.3.0: a control carrying `data-action-ongoing` keeps its
+              // otherwise hover-only action row visible while the action runs.
+              'data-action-ongoing': state.loading ? '' : undefined,
               title: Tooltip ? undefined : label,
               disabled: state.loading,
               onClick: () => {

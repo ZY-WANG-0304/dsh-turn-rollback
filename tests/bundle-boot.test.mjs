@@ -56,6 +56,23 @@ test('DSH app-boot loads standalone dsh-turn-rollback bundle over @deepseek-ai/d
 
     const baseYml = join(profileDir, 'cordis.yml');
     writeFileSync(baseYml, '[]\n');
+    // DSH 0.3.0's launcher context carries command-line overlay *files* that every
+    // composition rereads (ProfileContext.overlayPaths) instead of parsed rows.
+    const overlayPath = join(tempRoot, 'overlays.yml');
+    writeFileSync(
+      overlayPath,
+      [
+        '- id: session-telemetry-otel',
+        '  disabled: true',
+        '- id: hmr',
+        '  disabled: true',
+        '- id: sandbox-policy',
+        '  config:',
+        '    mode: workspace-write',
+        `    workspaceRoot: '${workspaceDir}'`,
+        '',
+      ].join('\n'),
+    );
     const profile = {
       name: 'rollback-only',
       dir: profileDir,
@@ -64,13 +81,8 @@ test('DSH app-boot loads standalone dsh-turn-rollback bundle over @deepseek-ai/d
       cwd: workspaceDir,
       home,
       startedBundles: ['@deepseek-ai/dsh-base', 'dsh-turn-rollback'],
-      managedBundles: [],
       telemetryDisabledEnv: '1',
-      overlays: [
-        { id: 'session-telemetry-otel', disabled: true },
-        { id: 'hmr', disabled: true },
-        { id: 'sandbox-policy', config: { mode: 'workspace-write', workspaceRoot: workspaceDir } },
-      ],
+      overlayPaths: [overlayPath],
     };
 
     const loaded = loadProfileDirectory('rollback-bundle-test', profileDir, DSH_INSTALL_ANCHOR);
