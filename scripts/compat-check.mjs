@@ -13,6 +13,7 @@
  *   node scripts/compat-check.mjs --version 0.3.1     # a specific version or dist-tag
  *   node scripts/compat-check.mjs --runtime <dir>     # reuse an installed DSH `node_modules`
  *   node scripts/compat-check.mjs --json              # machine-readable summary
+ *   node scripts/compat-check.mjs --strict-range      # exit 2 when outside engines.dsh
  *
  * `--runtime` takes a DSH installation's `node_modules` directory (the one that
  * contains `@deepseek-ai/dsh-app-boot`), which is what the tests' loader reads
@@ -36,14 +37,17 @@ const CACHE_ROOT = join(tmpdir(), 'dsh-turn-rollback-compat');
 
 /** @param {string[]} argv */
 function parseArgs(argv) {
-  const options = { version: 'next', runtime: '', json: false };
+  const options = { version: 'next', runtime: '', json: false, strictRange: false };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--json') options.json = true;
+    else if (arg === '--strict-range') options.strictRange = true;
     else if (arg === '--version') options.version = argv[++index] ?? 'next';
     else if (arg === '--runtime') options.runtime = argv[++index] ?? '';
     else if (arg === '--help' || arg === '-h') {
-      console.log('Usage: node scripts/compat-check.mjs [--version <dsh>] [--runtime <node_modules>] [--json]');
+      console.log(
+        'Usage: node scripts/compat-check.mjs [--version <dsh>] [--runtime <node_modules>] [--strict-range] [--json]',
+      );
       process.exit(0);
     } else {
       console.error(`Unknown argument: ${arg}`);
@@ -56,12 +60,37 @@ function parseArgs(argv) {
 /** npm run through the active executable, keeping the user's registry config. */
 function runNpm(args) {
   const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  return spawnSync(npm, args, { encoding: 'utf8', env: process.env });
+  const result = spawnSync(npm, args, { encoding: 'utf8', env: process.env });
+  if (result.error) {
+    throw new Error(`cannot run ${npm} ${args[0]}: ${result.error.message}`);
+  }
+  if (result.status === null) {
+    throw new Error(`${npm} ${args[0]} did not exit normally (signal ${result.signal ?? 'unknown'})`);
+  }
+  return result;
+}
+
+/**
+ * Pin a dist-tag or range to a concrete version before it becomes a cache key,
+ * otherwise `--version next` answers with whatever `next` meant the first time
+ * it ran — the opposite of a compatibility sweep.
+ * @param {string} version npm version, range, or dist-tag
+ */
+function resolveVersion(version) {
+  if (/^\d+\.\d+\.\d+/.test(version)) return version;
+  const result = runNpm(['view', `@deepseek-ai/dsh@${version}`, 'version', '--json']);
+  if (result.status !== 0) {
+    throw new Error(`cannot resolve @deepseek-ai/dsh@${version}:\n${result.stderr || result.stdout}`);
+  }
+  const parsed = JSON.parse(result.stdout);
+  const resolved = Array.isArray(parsed) ? parsed.at(-1) : String(parsed).trim();
+  if (!resolved) throw new Error(`@deepseek-ai/dsh@${version} resolved to no version`);
+  return resolved;
 }
 
 /**
  * Install one DSH version into the cache and return its `node_modules`.
- * @param {string} version npm version or dist-tag
+ * @param {string} version concrete npm version (already pinned)
  */
 function prepareRuntime(version) {
   const target = join(CACHE_ROOT, version.replace(/[^0-9A-Za-z._-]/g, '_'));
@@ -105,12 +134,15 @@ function runtimeVersion(modulesDir) {
  */
 function rangeVerdict(modulesDir, version, range) {
   if (!version || !range) return { checked: false, satisfied: null };
-  try {
-    const semver = createRequire(join(modulesDir, 'semver', 'package.json'))('semver');
-    return { checked: true, satisfied: semver.satisfies(version, range, { includePrerelease: true }) };
-  } catch {
-    return { checked: false, satisfied: null };
+  for (const anchor of [join(modulesDir, 'semver', 'package.json'), import.meta.url]) {
+    try {
+      const semver = createRequire(anchor)('semver');
+      return { checked: true, satisfied: semver.satisfies(version, range, { includePrerelease: true }) };
+    } catch {
+      // Try the next anchor; the runtime may nest semver under the CLI package.
+    }
   }
+  return { checked: false, satisfied: null };
 }
 
 /** Every `tests/*.test.mjs`, sorted, so a new suite is picked up automatically. */
@@ -129,8 +161,10 @@ function main() {
 
   let modulesDir = options.runtime ? resolve(options.runtime) : '';
   let cached = false;
+  let pinned = options.version;
   if (!modulesDir) {
-    const prepared = prepareRuntime(options.version);
+    pinned = resolveVersion(options.version);
+    const prepared = prepareRuntime(pinned);
     modulesDir = prepared.modulesDir;
     cached = prepared.cached;
   }
@@ -148,6 +182,9 @@ function main() {
       env: { ...process.env, DSH_MODULES_DIR: modulesDir },
     },
   );
+  if (result.error) {
+    throw new Error(`cannot run the test suite: ${result.error.message}`);
+  }
   const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
   const passed = Number(/^# pass (\d+)$/m.exec(output)?.[1] ?? output.match(/pass (\d+)/)?.[1] ?? 0);
   const failed = Number(/^# fail (\d+)$/m.exec(output)?.[1] ?? output.match(/fail (\d+)/)?.[1] ?? 0);
@@ -156,6 +193,8 @@ function main() {
 
   const summary = {
     plugin: `${manifest.name}@${manifest.version}`,
+    requested: options.runtime ? null : options.version,
+    pinned: pinned === options.version ? null : pinned,
     dsh: version,
     runtime: modulesDir,
     runtimeCached: cached,
@@ -188,12 +227,22 @@ function main() {
     }
   }
 
-  process.exit(ok ? 0 : 1);
+  if (!ok) process.exit(1);
+  // 0 = verified inside the declared range, 2 = the suite passed but this build
+  // is outside (or not checkable against) engines.dsh, which is a decision for a
+  // human, not a test failure.
+  const rangeUnknown = verdict.checked === false;
+  process.exit(rangeUnknown || verdict.satisfied === false ? (options.strictRange ? 2 : 0) : 0);
 }
 
 try {
   main();
 } catch (error) {
-  console.error(`compat-check failed: ${error instanceof Error ? error.message : String(error)}`);
+  const message = error instanceof Error ? error.message : String(error);
+  if (process.argv.includes('--json')) {
+    console.log(JSON.stringify({ ok: false, error: { message } }, null, 2));
+  } else {
+    console.error(`compat-check failed: ${message}`);
+  }
   process.exit(1);
 }

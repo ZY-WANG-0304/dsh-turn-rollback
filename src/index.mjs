@@ -40,13 +40,13 @@ export const CHECKPOINT_RESTORE_PATH = '/api/dsh-turn-rollback/restore';
  * The write API is therefore resolved at `Service.init` instead: a future move
  * downgrades to a logged, self-disabled plugin rather than a failed entry.
  *
- * Add the new home here when DSH moves it again.
+ * A list rather than a single specifier: when DSH moves the API again, add the
+ * new home next to the old one and both DSH lines keep working. The 0.2.x
+ * location (`@deepseek-ai/dsh-session`) is deliberately absent — `engines.dsh`
+ * no longer admits that line, and a fallback that cannot resolve would only
+ * look like support.
  */
-export const SESSION_RECORD_MODULES = [
-  '@deepseek-ai/dsh-session-store',
-  // 0.2.x location; only reachable on an exempted old profile.
-  '@deepseek-ai/dsh-session',
-];
+export const SESSION_RECORD_MODULES = ['@deepseek-ai/dsh-session-store'];
 
 /**
  * Resolve the plugin-record writer without a static import.
@@ -66,7 +66,9 @@ export async function loadSessionRecordApi(candidates = SESSION_RECORD_MODULES) 
       tried.push(`${specifier}: ${error?.code || error?.message || 'unavailable'}`);
     }
   }
-  return { error: tried.join('; ') };
+  return {
+    error: tried.length > 0 ? tried.join('; ') : 'no candidate module was configured',
+  };
 }
 
 /**
@@ -104,6 +106,21 @@ function canonicalLockKey(cwd) {
 function sameWorkspaceDirectory(first, second) {
   if (!first || !second) return true;
   return canonicalLockKey(first) === canonicalLockKey(second);
+}
+
+/**
+ * Compare a Turn's capture directory with the Session's current workspace.
+ *
+ * Unlike {@link sameWorkspaceDirectory}, a missing side answers `false`: this
+ * decision guards a real file write, so a Turn whose bucket cannot be proven is
+ * never offered for a code restore. Fail-open here is how a workspace switch
+ * silently turns into a restore into the checkout the Session has left.
+ * @param {string | null | undefined} capturedCwd
+ * @param {string | null | undefined} liveCwd
+ */
+function sameWorkspaceAsLiveSession(capturedCwd, liveCwd) {
+  if (!capturedCwd || !liveCwd) return false;
+  return canonicalLockKey(capturedCwd) === canonicalLockKey(liveCwd);
 }
 
 function hasNonEmptyTextBlock(message) {
@@ -225,7 +242,7 @@ export function readSessionCheckpointsState(session) {
       continue;
     }
     const record = checkpointRecordOf(event);
-    if (!record || record.type !== CHECKPOINT_RECORD_TYPE) {
+    if (!record) {
       if (pendingAfterTurn !== null && typeof event.seq === 'number') {
         postEndCutoffSeqByTurn.set(pendingAfterTurn, event.seq);
         pendingAfterTurn = null;
@@ -292,6 +309,9 @@ export function readSessionCheckpointsState(session) {
           ? turnEndSeq
           : null;
     const messageId = closingMessageIdByTurn.get(turn) ?? null;
+    // The directory `entry.after` was captured in, kept apart from `entry.cwd`,
+    // which any later `restored` record may overwrite.
+    const afterCwd = existing.after ? afterCwdByTurn.get(turn) ?? existing.cwd ?? null : null;
     const isLatestTurn = maxCompletedTurn !== null && turn === maxCompletedTurn;
     // A Turn is only restorable inside the workspace it was captured in: DSH
     // 0.2.2-rc.4 made `sandboxPolicy.resolve({ session }).workspaceRoot` follow the
@@ -332,9 +352,10 @@ export function readSessionCheckpointsState(session) {
       canRollback,
       canRewindConversation,
       nextUserPrompt,
+      afterCwd,
     });
   }
-  return { entries, currentBaseline, maxCompletedTurn };
+  return { entries, currentBaseline, currentBaselineCwd, maxCompletedTurn };
 }
 
 /**
@@ -397,10 +418,10 @@ export class TurnRollbackService extends Service {
     }
     const seq = this.recordApi.appendPluginRecord(session, CHECKPOINT_RECORD_TYPE, payload);
     this.diagnostics.checkpointsWritten += 1;
-    const events = session.snapshotEvents?.() ?? [];
-    const visible = events.some(
-      (event) => event.seq === seq && checkpointRecordOf(event) !== null,
-    );
+    // Read back just this event: a full-log snapshot copies the whole log and is
+    // deprecated by DSH, and one event is all this check needs.
+    const [written] = session.snapshotEvents?.(seq, seq + 1) ?? [];
+    const visible = checkpointRecordOf(written) !== null;
     if (!visible) {
       this.warnOnce(
         session,
@@ -420,6 +441,18 @@ export class TurnRollbackService extends Service {
   noteAppendFailure(session, error) {
     const stillLive = Boolean(session?.id && this.ctx.sessions?.get?.(session.id));
     if (!stillLive) return;
+    // DSH rejects appends during its own lifecycles (before `session/created`
+    // completes, during another append's publication). Those are expected
+    // timing, not a broken record contract, and must not occupy the once-only
+    // warning slot that a real break needs.
+    const message = error instanceof Error ? error.message : String(error);
+    if (
+      /cannot append outside a SessionStore|cannot append before session\/created|cannot append reenter/i.test(
+        message,
+      )
+    ) {
+      return;
+    }
     this.warnOnce(
       session,
       'append',
@@ -561,21 +594,21 @@ export class TurnRollbackService extends Service {
     const cwd = this.resolveCwd(session);
     // A workspace the plugin deliberately does not snapshot (no Git, or a
     // directory it may not read) must not read as a contract failure.
-    if (!(await isSnapshotableDirectory(cwd))) return 'skipped';
+    if (!(await isSnapshotableDirectory(cwd))) return { outcome: 'skipped' };
     const snapshot = await captureSnapshot(cwd, {
       storageDir: this.config.storageDir,
     });
     try {
-      this.appendCheckpoint(session, {
+      const seq = this.appendCheckpoint(session, {
         turn,
         phase: 'after',
         cwd,
         snapshot,
       });
-      return 'recorded';
+      return { outcome: 'recorded', seq };
     } catch (error) {
       this.noteAppendFailure(session, error);
-      return 'failed';
+      return { outcome: 'failed' };
     }
   }
 
@@ -587,12 +620,15 @@ export class TurnRollbackService extends Service {
    * @param {any} session
    * @param {number} turn
    */
-  verifyTurnCaptured(session, turn) {
-    const entry = readSessionCheckpointsState(session).entries.find((item) => item.turn === turn);
-    if (entry?.after) return;
+  verifyTurnCaptured(session, turn, seq) {
+    const [written] = typeof seq === 'number' ? (session.snapshotEvents?.(seq, seq + 1) ?? []) : [];
+    const record = checkpointRecordOf(written);
+    if (record && record.data?.turn === turn && record.data?.phase === 'after') return;
+    // One key per session: a persistent break would otherwise log once per Turn
+    // and push the first (most useful) entry out of the bounded warning list.
     this.warnOnce(
       session,
-      `turn-${turn}`,
+      'checkpoint-unreadable',
       `turn ${turn} ended and a snapshot was taken, but no readable checkpoint was recorded for it; the Session event or record format may have changed`,
     );
   }
@@ -648,19 +684,36 @@ export class TurnRollbackService extends Service {
     await this.waitForSession(sessionId);
     const session = this.ctx.sessions.get(sessionId);
     if (!session) return [];
+    // The authoritative question is not "do these records agree with each
+    // other" but "was this Turn captured in the directory the Session works in
+    // right now". A Session that entered a worktree keeps its earlier Turns in
+    // the old bucket until the new one completes a Turn, so record-only checks
+    // stay green across that whole window.
+    const liveCwd = this.resolveCwd(session);
     const { entries } = readSessionCheckpointsState(session);
-    return entries.map((entry) => ({
-      turn: entry.turn,
-      messageId: entry.messageId ?? null,
-      isLatestTurn: Boolean(entry.isLatestTurn),
-      isCurrentCode: Boolean(entry.isCurrentCode),
-      canRollback: Boolean(entry.canRollback),
-      rewindAtSeq: typeof entry.rewindAtSeq === 'number' ? entry.rewindAtSeq : null,
-      canRewindConversation: Boolean(entry.canRewindConversation),
-      nextUserPrompt: typeof entry.nextUserPrompt === 'string' && entry.nextUserPrompt.length > 0
-        ? entry.nextUserPrompt
-        : null,
-    }));
+    return entries.map((entry) => {
+      const hasAfter = Boolean(entry.after);
+      const sameWorkspace =
+        hasAfter && sameWorkspaceAsLiveSession(entry.afterCwd ?? entry.cwd ?? null, liveCwd);
+      const codeRestoreScope = !hasAfter
+        ? 'unavailable'
+        : sameWorkspace
+          ? 'current-workspace'
+          : 'other-workspace';
+      return {
+        turn: entry.turn,
+        messageId: entry.messageId ?? null,
+        isLatestTurn: Boolean(entry.isLatestTurn),
+        isCurrentCode: Boolean(entry.isCurrentCode && sameWorkspace),
+        canRollback: Boolean(entry.canRollback && sameWorkspace),
+        codeRestoreScope,
+        rewindAtSeq: typeof entry.rewindAtSeq === 'number' ? entry.rewindAtSeq : null,
+        canRewindConversation: Boolean(entry.canRewindConversation),
+        nextUserPrompt: typeof entry.nextUserPrompt === 'string' && entry.nextUserPrompt.length > 0
+          ? entry.nextUserPrompt
+          : null,
+      };
+    });
   }
 
   /**
@@ -679,7 +732,7 @@ export class TurnRollbackService extends Service {
       if (agent && agent.status === 'running') {
         throw new Error('Cannot rollback while the agent is still running a turn.');
       }
-      const { entries, currentBaseline } = readSessionCheckpointsState(session);
+      const { entries, currentBaseline, currentBaselineCwd } = readSessionCheckpointsState(session);
       const targetEntry = entries.find((entry) => entry.turn === turn);
       if (!targetEntry?.after) {
         throw new Error(`No post-turn checkpoint recorded for turn ${turn}.`);
@@ -687,23 +740,58 @@ export class TurnRollbackService extends Service {
       if (!currentBaseline) {
         throw new Error('No post-turn baseline snapshot available to verify workspace integrity.');
       }
-      const cwd = targetEntry.cwd || this.resolveCwd(session);
+      // A code restore rewrites files, so it needs all three buckets to agree:
+      // the Turn's capture directory, the baseline's, and where the Session
+      // works now. The UI hides the action, but this route is reachable directly.
+      const cwd = targetEntry.afterCwd ?? targetEntry.cwd ?? null;
+      const liveCwd = this.resolveCwd(session);
+      if (!sameWorkspaceAsLiveSession(cwd, liveCwd)) {
+        throw new Error(
+          `Turn ${turn} was captured in ${cwd ?? 'an unknown workspace'}, but this session now works in ${liveCwd}; restoring its code would rewrite a checkout the session has left.`,
+        );
+      }
+      if (!sameWorkspaceAsLiveSession(currentBaselineCwd, cwd)) {
+        throw new Error(
+          `The latest checkpoint was captured in ${currentBaselineCwd ?? 'an unknown workspace'}, so turn ${turn} cannot be verified against it.`,
+        );
+      }
       return this.withWorkspaceLock(cwd, async () => {
         await restoreSnapshot(cwd, currentBaseline, targetEntry.after, {
           storageDir: this.config.storageDir,
         });
-        this.appendCheckpoint(session, {
-          turn,
-          phase: 'restored',
-          cwd,
-          snapshot: targetEntry.after,
-        });
-        return { ok: true, turn, cwd };
+        // The files are already restored here: a rejected baseline record must
+        // not turn a successful restore into a failed request, or the user is
+        // left with new files and a baseline that claims otherwise.
+        try {
+          this.appendCheckpoint(session, {
+            turn,
+            phase: 'restored',
+            cwd,
+            snapshot: targetEntry.after,
+          });
+          return { ok: true, turn, cwd, baselineRecorded: true };
+        } catch (error) {
+          this.noteAppendFailure(session, error);
+          return {
+            ok: true,
+            turn,
+            cwd,
+            baselineRecorded: false,
+            warning: `Files were restored, but the new baseline could not be recorded: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          };
+        }
       });
     });
   }
 
   async [Service.init]() {
+    // Serve the routes before any early return: a plugin that is disabled or
+    // degraded must still be able to say why, instead of disappearing and
+    // leaving the browser half to render nothing with no explanation.
+    this.registerRoutes();
+
     if (!this.config.enabled) {
       this.diagnostics.reason = 'disabled by configuration';
       return;
@@ -717,9 +805,6 @@ export class TurnRollbackService extends Service {
       this.diagnostics.available = false;
       this.diagnostics.reason = `plugin-record API unavailable (${loaded.error})`;
       this.ctx.logger?.warn(`turn-rollback: disabled — ${this.diagnostics.reason}`);
-      // Still serve the routes so the browser half reports the reason instead of
-      // rendering nothing at all.
-      this.registerRoutes();
       return;
     }
     this.recordApi = loaded;
@@ -759,8 +844,6 @@ export class TurnRollbackService extends Service {
     this.ctx.on('session/disposed', (session) => {
       this.turnOneBeforeCaptured.delete(session.id);
     });
-
-    this.registerRoutes();
   }
 
   /**
@@ -799,8 +882,8 @@ export class TurnRollbackService extends Service {
         return;
       }
       void this.enqueue(session.id, async () => {
-        const outcome = await this.captureAfterTurn(session, turn);
-        if (outcome === 'recorded') this.verifyTurnCaptured(session, turn);
+        const captured = await this.captureAfterTurn(session, turn);
+        if (captured.outcome === 'recorded') this.verifyTurnCaptured(session, turn, captured.seq);
       });
     }
   }

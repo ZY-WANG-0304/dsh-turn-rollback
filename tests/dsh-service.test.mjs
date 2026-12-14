@@ -531,7 +531,7 @@ test('TurnRollbackService exposes autoArchiveSourceOnRewind config via checkpoin
   try {
     mkdirSync(workspaceDir, { recursive: true });
 
-    const runWithConfig = async (configOverride, expectedFlag) => {
+    const runWithConfig = async (configOverride, expectedFlag, expectedDiagnostics = null) => {
       const routes = new Map();
       const ctx = new Context();
       await ctx.plugin(SessionStore).await();
@@ -559,6 +559,20 @@ test('TurnRollbackService exposes autoArchiveSourceOnRewind config via checkpoin
         const body = await response.json();
         assert.deepEqual(body.checkpoints, []);
         assert.deepEqual(body.config, { autoArchiveSourceOnRewind: expectedFlag });
+        if (expectedDiagnostics) {
+          // A plugin disabled by configuration must still say so: the routes are
+          // registered before every early return, so the browser half is never
+          // left guessing why nothing is offered.
+          assert.ok(listRoute, 'routes must exist even when the plugin is disabled');
+          assert.equal(body.diagnostics.available, expectedDiagnostics.available);
+          assert.match(body.diagnostics.reason, expectedDiagnostics.reason);
+          await assert.rejects(
+            () => ctx.turnRollback.rollbackTurn(sessionId, 1),
+            /unavailable/i,
+          );
+        } else {
+          assert.equal(body.diagnostics.available, true);
+        }
       } finally {
         await ctx.fiber.dispose();
       }
@@ -566,6 +580,10 @@ test('TurnRollbackService exposes autoArchiveSourceOnRewind config via checkpoin
 
     await runWithConfig({}, false);
     await runWithConfig({ autoArchiveSourceOnRewind: true }, true);
+    await runWithConfig({ enabled: false }, false, {
+      available: false,
+      reason: /disabled by configuration/,
+    });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -610,17 +628,20 @@ test('session record API is resolved dynamically and the local reader matches DS
         'local reader must agree with the DSH helper it replaced',
       );
 
-      // 3. The canary reports a record the reader cannot index back to a turn.
-      ctx.turnRollback.appendCheckpoint(session, {
+      // 3. The canary reports a record that exists but does not index back to the
+      // turn it was written for — what a record-format change looks like.
+      // (The separate "written but unreadable" branch needs a Session-format
+      // change and is not simulated here.)
+      const mismatchedSeq = ctx.turnRollback.appendCheckpoint(session, {
+        turn: 3,
         phase: 'after',
         cwd: workspaceDir,
         snapshot: { tree: 'tree-b', files: {} },
       });
-      // Turn 2 has no checkpoint at all, which is what a shape change looks like.
-      ctx.turnRollback.verifyTurnCaptured(session, 2);
+      ctx.turnRollback.verifyTurnCaptured(session, 2, mismatchedSeq);
       let warnings = ctx.turnRollback.diagnosticsView().warnings;
       assert.equal(warnings.length, 1);
-      assert.equal(warnings[0].kind, 'turn-2');
+      assert.equal(warnings[0].kind, 'checkpoint-unreadable');
       assert.match(warnings[0].message, /no readable checkpoint/);
 
       // 4. A malformed turn event shape is reported instead of silently ignored.
@@ -682,6 +703,93 @@ test('service disables itself with a visible reason when the plugin-record API i
     }
   } finally {
     SESSION_RECORD_MODULES.push(...savedCandidates);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('code restore follows the Session workspace, not the recorded one', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-turn-rollback-livecwd-'));
+  const A = join(root, 'A');
+  const B = join(root, 'B');
+  const storageDir = join(root, 'shadow-storage');
+  try {
+    for (const dir of [A, B]) {
+      mkdirSync(dir, { recursive: true });
+      execFileSync('git', ['init', '-b', 'main'], { cwd: dir });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+      writeFileSync(join(dir, 'app.js'), 'v1\n');
+      execFileSync('git', ['add', '.'], { cwd: dir });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: dir });
+    }
+
+    // DSH resolves a Session's working root through the working-directory
+    // service first, so this fake is the real switch a `cd` performs.
+    let liveCwd = A;
+    const ctx = new Context();
+    await ctx.plugin(SessionStore).await();
+    await ctx.plugin(PersistedSessionDataService).await();
+    // SandboxPolicyService waits for `sessionProjections`, so without it the
+    // policy never activates and `resolveCwd` silently falls back to header.cwd.
+    await ctx.plugin(SessionProjectionRegistry).await();
+    ctx.provide('workingDirectory', { get: () => liveCwd });
+    await ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: A }).await();
+    await ctx.plugin(TurnRollbackService, { enabled: true, storageDir }).await();
+    try {
+      const sessionId = SessionId('live-cwd-1');
+      const session = await createPublishedSession(ctx, sessionId, { cwd: A });
+
+      session.append('turn/start', { turn: 1 });
+      await ctx.turnRollback.waitForSession(sessionId);
+      writeFileSync(join(A, 'app.js'), 'v2\n');
+      session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+      await ctx.turnRollback.waitForSession(sessionId);
+
+      session.append('turn/start', { turn: 2 });
+      await ctx.turnRollback.waitForSession(sessionId);
+      writeFileSync(join(A, 'app.js'), 'v3\n');
+      session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+      await ctx.turnRollback.waitForSession(sessionId);
+
+      // The write side must really record the capture directory, otherwise the
+      // comparison below silently passes for every Turn.
+      assert.equal(readSessionCheckpoints(session)[0].cwd, A);
+
+      const inA = await ctx.turnRollback.listCheckpoints(sessionId);
+      assert.equal(inA[0].canRollback, true);
+      assert.equal(inA[0].codeRestoreScope, 'current-workspace');
+
+      // The Session moves to B before any turn completes there: the later
+      // records still name A, so only a live comparison can catch this window.
+      liveCwd = B;
+      const inB = await ctx.turnRollback.listCheckpoints(sessionId);
+      assert.equal(inB[0].canRollback, false, 'a Turn captured in A must not offer a code restore from B');
+      assert.equal(inB[0].isCurrentCode, false);
+      assert.equal(inB[0].codeRestoreScope, 'other-workspace');
+      assert.equal(inB[0].canRewindConversation, true, 'conversation rewind stays available');
+
+      const beforeRefusal = readFileSync(join(A, 'app.js'), 'utf8');
+      await assert.rejects(
+        () => ctx.turnRollback.rollbackTurn(sessionId, 1),
+        /captured in .*A.* but this session now works in .*B/s,
+      );
+      assert.equal(
+        readFileSync(join(A, 'app.js'), 'utf8'),
+        beforeRefusal,
+        'a refused restore must not touch the checkout the Session has left',
+      );
+
+      // Returning to A restores the ordinary behaviour.
+      liveCwd = A;
+      const backInA = await ctx.turnRollback.listCheckpoints(sessionId);
+      assert.equal(backInA[0].canRollback, true);
+      assert.equal(backInA[0].codeRestoreScope, 'current-workspace');
+      await ctx.turnRollback.rollbackTurn(sessionId, 1);
+      assert.equal(readFileSync(join(A, 'app.js'), 'utf8'), 'v2\n');
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

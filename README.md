@@ -60,6 +60,8 @@ Customize plugin options in your profile's `cordis.patch.yml`:
 
 - Edits inside nested Git repositories or submodules are skipped rather than tracked in the outer workspace snapshot.
 - If a turn modifies `.gitignore` to newly ignore a file that already exists on disk, restoring across that `.gitignore` transition fails safely instead of overwriting the newly ignored file.
+- Code restore follows the Session's **current** workspace. A Turn captured in a directory the Session has since left (for example after `enter_worktree`) keeps conversation rewind and loses the code action, both in the menu (`codeRestoreScope: "other-workspace"`) and in the restore route, which refuses instead of rewriting the old checkout.
+- `engines.dsh` is bounded per DSH release line (`>=0.3.0-rc.1 <0.4.0-0`), because DSH changes APIs inside a minor. A newer DSH line is refused at install time until the plugin is revalidated; `npm run compat:check` is that revalidation.
 
 ## HTTP API
 
@@ -67,8 +69,8 @@ Exposed on DSH's authenticated `ctx.connection.fetch` router:
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/api/dsh-turn-rollback/checkpoints?sessionId=<id>` | Returns per-turn rewind metadata (`turn`, `messageId`, `isLatestTurn`, `isCurrentCode`, `canRollback`, `rewindAtSeq`, `canRewindConversation`, `nextUserPrompt`). |
-| `POST` | `/api/dsh-turn-rollback/restore` | Restores workspace files to `turn[N].after` with JSON body `{ "sessionId": "<id>", "turn": 1 }`. |
+| `GET` | `/api/dsh-turn-rollback/checkpoints?sessionId=<id>` | Returns per-turn rewind metadata (`turn`, `messageId`, `isLatestTurn`, `isCurrentCode`, `canRollback`, `codeRestoreScope`, `rewindAtSeq`, `canRewindConversation`, `nextUserPrompt`), the plugin `config`, and `diagnostics` (`available`, `reason`, `recordModule`, `checkpointsWritten`, `warnings`) so a degraded or disabled plugin explains itself. |
+| `POST` | `/api/dsh-turn-rollback/restore` | Restores workspace files to `turn[N].after` with JSON body `{ "sessionId": "<id>", "turn": 1 }`. Responds `409` for a Turn captured in another workspace, and reports `baselineRecorded: false` (with `warning`) when the files were restored but the new baseline could not be logged. |
 
 ## Development & Testing
 
