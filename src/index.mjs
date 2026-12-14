@@ -259,6 +259,7 @@ export class TurnRollbackService extends Service {
   static Config = z.object({
     enabled: z.boolean().default(true),
     storageDir: z.string().default(''),
+    autoArchiveSourceOnRewind: z.boolean().default(false),
   });
 
   constructor(ctx, config) {
@@ -544,7 +545,15 @@ export class TurnRollbackService extends Service {
             return Response.json({ error: 'Missing sessionId' }, { status: 400 });
           }
           const checkpoints = await this.listCheckpoints(sessionId);
-          return Response.json({ checkpoints }, { headers: { 'cache-control': 'no-store' } });
+          return Response.json(
+            {
+              checkpoints,
+              config: {
+                autoArchiveSourceOnRewind: Boolean(this.config.autoArchiveSourceOnRewind),
+              },
+            },
+            { headers: { 'cache-control': 'no-store' } },
+          );
         },
       });
 

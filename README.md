@@ -50,6 +50,8 @@ Customize plugin options in your profile's `cordis.patch.yml`:
 - id: turn-rollback
   config:
     enabled: true
+    # Automatically archive the source session after a conversation rewind forks into a new session
+    autoArchiveSourceOnRewind: false
     # Optional custom directory for Shadow Git snapshot storage
     # storageDir: /path/to/storage
 ```

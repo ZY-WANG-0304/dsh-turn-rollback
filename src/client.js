@@ -29,6 +29,7 @@ window.__ModuleLoader__.load({
     const RESTORE_PATH = '/api/dsh-turn-rollback/restore';
     const STYLE_TAG_ID = 'dsh-turn-rollback/AssistantAction.css';
     const LOCALE_NS = 'dsh-turn-rollback';
+    const AUTO_ARCHIVE_STORAGE_KEY = 'dsh-turn-rollback:autoArchiveSourceOnRewind';
 
     const DICTIONARIES = {
       zh: {
@@ -38,6 +39,7 @@ window.__ModuleLoader__.load({
         'menu.rewindBoth': '恢复会话并还原代码',
         'menu.rewindConversation': '仅恢复会话（保留当前代码）',
         'menu.restoreCode': '仅还原代码（保留当前会话）',
+        'menu.autoArchiveSource': '回溯后自动归档原会话',
         'menu.confirmLabel': '再次点击确认：{action}',
         'menu.codeAlreadyAtTurn': '代码已处于第 {turn} 轮结束时的状态',
         'status.restored': '已还原代码',
@@ -51,6 +53,7 @@ window.__ModuleLoader__.load({
         'menu.rewindBoth': 'Restore conversation & code',
         'menu.rewindConversation': 'Restore conversation only (keep current code)',
         'menu.restoreCode': 'Restore code only (keep conversation)',
+        'menu.autoArchiveSource': 'Auto-archive source session',
         'menu.confirmLabel': 'Click again to confirm: {action}',
         'menu.codeAlreadyAtTurn': 'Code is already at the end of turn #{turn}',
         'status.restored': 'Code restored',
@@ -155,9 +158,56 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function CheckboxIcon({ checked }) {
+      return h(
+        'svg',
+        {
+          viewBox: '0 0 16 16',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: '1.4',
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+        },
+        h('rect', { x: '2.5', y: '2.5', width: '11', height: '11', rx: '2.2' }),
+        checked ? h('path', { d: 'M5.2 8.2 7.1 10.1 10.9 6.1' }) : null,
+      );
+    }
+
+    /** @type {Set<(value: boolean | null) => void>} */
+    const autoArchivePrefListeners = new Set();
+
+    function readAutoArchivePref() {
+      try {
+        const raw = window.localStorage?.getItem(AUTO_ARCHIVE_STORAGE_KEY);
+        if (raw === 'true') return true;
+        if (raw === 'false') return false;
+      } catch {}
+      return null;
+    }
+
+    function writeAutoArchivePref(value) {
+      try {
+        window.localStorage?.setItem(AUTO_ARCHIVE_STORAGE_KEY, value ? 'true' : 'false');
+      } catch {}
+      for (const listener of autoArchivePrefListeners) {
+        try {
+          listener(value);
+        } catch {}
+      }
+    }
+
+    function subscribeAutoArchivePref(listener) {
+      autoArchivePrefListeners.add(listener);
+      return () => {
+        autoArchivePrefListeners.delete(listener);
+      };
+    }
+
     // Shared per-session checkpoints store so all mounted assistant-action buttons
     // stay synchronized when new turns complete or when any turn restores code.
-    /** @type {Map<string, { checkpoints: any[], listeners: Set<(checkpoints: any[]) => void>, inFlight: Promise<any[]> | null, timers: Map<number, any> }>} */
+    /** @type {Map<string, { checkpoints: any[], config: { autoArchiveSourceOnRewind: boolean }, loaded: boolean, listeners: Set<(snapshot: { checkpoints: any[], config: { autoArchiveSourceOnRewind: boolean } }) => void>, inFlight: Promise<any[]> | null, timers: Map<number, any> }>} */
     const sessionCheckpointStores = new Map();
 
     function getSessionStore(sessionId) {
@@ -165,6 +215,8 @@ window.__ModuleLoader__.load({
       if (!store) {
         store = {
           checkpoints: [],
+          config: { autoArchiveSourceOnRewind: false },
+          loaded: false,
           listeners: new Set(),
           inFlight: null,
           timers: new Map(),
@@ -186,9 +238,14 @@ window.__ModuleLoader__.load({
         .then((payload) => {
           if (payload && Array.isArray(payload.checkpoints)) {
             store.checkpoints = payload.checkpoints;
+            store.config = {
+              autoArchiveSourceOnRewind: Boolean(payload.config?.autoArchiveSourceOnRewind),
+            };
+            store.loaded = true;
+            const snapshot = { checkpoints: store.checkpoints, config: store.config };
             for (const listener of store.listeners) {
               try {
-                listener(store.checkpoints);
+                listener(snapshot);
               } catch {}
             }
           }
@@ -222,8 +279,8 @@ window.__ModuleLoader__.load({
       if (!sessionId) return () => {};
       const store = getSessionStore(sessionId);
       store.listeners.add(listener);
-      if (store.checkpoints.length > 0) {
-        listener(store.checkpoints);
+      if (store.loaded || store.checkpoints.length > 0) {
+        listener({ checkpoints: store.checkpoints, config: store.config });
       }
       return () => {
         store.listeners.delete(listener);
@@ -242,12 +299,17 @@ window.__ModuleLoader__.load({
       const canForkApi = Boolean(props.canForkApi);
       const translate = props.t;
       const [checkpoint, setCheckpoint] = React.useState(null);
+      const [pluginConfig, setPluginConfig] = React.useState({ autoArchiveSourceOnRewind: false });
+      const [autoArchivePref, setAutoArchivePref] = React.useState(() => readAutoArchivePref());
       const [open, setOpen] = React.useState(false);
       const [confirmAction, setConfirmAction] = React.useState(null);
       const [state, setState] = React.useState({ loading: false, statusKey: '', error: '' });
 
       React.useEffect(() => {
         ensureStyles();
+        return subscribeAutoArchivePref((value) => {
+          setAutoArchivePref(value);
+        });
       }, []);
 
       React.useEffect(() => {
@@ -276,9 +338,12 @@ window.__ModuleLoader__.load({
           setState((prev) => (prev.error || prev.statusKey ? { ...prev, statusKey: '', error: '' } : prev));
           return undefined;
         }
-        const unsubscribe = subscribeSessionCheckpoints(sessionId, (checkpoints) => {
+        const unsubscribe = subscribeSessionCheckpoints(sessionId, ({ checkpoints, config }) => {
           const match = checkpoints.find((entry) => entry.messageId === messageId) || null;
           setCheckpoint(match);
+          if (config) {
+            setPluginConfig(config);
+          }
           if (match) {
             setState((prev) => {
               const clearStatus = Boolean(prev.statusKey && (match.canRollback || !match.isCurrentCode));
@@ -327,14 +392,23 @@ window.__ModuleLoader__.load({
         await refreshSessionCheckpoints(sessionId, { force: true });
       };
 
+      const effectiveAutoArchive =
+        autoArchivePref !== null ? autoArchivePref : Boolean(pluginConfig?.autoArchiveSourceOnRewind);
+
       const runForkConversation = async () => {
         if (typeof forkAndOpen !== 'function' || typeof checkpoint?.rewindAtSeq !== 'number') {
           throw new Error(translate('error.forkUnavailable'));
         }
-        await forkAndOpen(checkpoint.rewindAtSeq, checkpoint.nextUserPrompt ?? null);
+        await forkAndOpen(checkpoint.rewindAtSeq, checkpoint.nextUserPrompt ?? null, {
+          autoArchiveSource: effectiveAutoArchive,
+        });
       };
 
       const executeAction = async (actionId) => {
+        if (actionId === 'toggle-auto-archive') {
+          writeAutoArchivePref(!effectiveAutoArchive);
+          return;
+        }
         if (!sessionId || !turnNumber || state.loading) return;
         // Require a lightweight second click for destructive disk writes.
         if ((actionId === 'rewind-both' || actionId === 'restore-code') && confirmAction !== actionId) {
@@ -421,6 +495,19 @@ window.__ModuleLoader__.load({
         });
       }
 
+      if (canRewindConversation) {
+        menuItems.push({ type: 'separator', id: 'auto-archive-sep' });
+        menuItems.push({
+          id: 'toggle-auto-archive',
+          label: translate('menu.autoArchiveSource'),
+          icon: h(
+            'span',
+            { className: 'dsh-turn-rollback-menu-icon' },
+            h(CheckboxIcon, { checked: effectiveAutoArchive }),
+          ),
+        });
+      }
+
       const buttonEl = hasAnyAction
         ? h(
             'button',
@@ -487,6 +574,7 @@ window.__ModuleLoader__.load({
         slots: { required: true },
         locale: { required: true },
         sessions: { required: false },
+        workspaces: { required: false },
         uiWorkspace: { required: false },
         conversation: { required: false },
       },
@@ -504,6 +592,7 @@ window.__ModuleLoader__.load({
               locale: LOCALE_NS,
               inject: (sessionId) => {
                 const sessions = ctx.get?.('sessions') ?? ctx.sessions;
+                const workspaces = ctx.get?.('workspaces') ?? ctx.workspaces;
                 const uiWorkspace = ctx.get?.('uiWorkspace') ?? ctx.uiWorkspace;
                 const conversation = ctx.get?.('conversation') ?? ctx.conversation;
                 const canForkApi = typeof sessions?.fork === 'function';
@@ -511,14 +600,14 @@ window.__ModuleLoader__.load({
                   sessionId,
                   canForkApi,
                   forkAndOpen: canForkApi
-                    ? async (atSeq, prefillPrompt) => {
+                    ? async (atSeq, prefillPrompt, options = {}) => {
                         const childId = await sessions.fork({
                           sessionId,
                           atSeq,
                           increaseTitle: true,
                         });
                         if (typeof uiWorkspace?.openSession === 'function') {
-                          uiWorkspace.openSession(childId);
+                          await Promise.resolve(uiWorkspace.openSession(childId));
                         }
                         if (
                           typeof prefillPrompt === 'string' &&
@@ -547,6 +636,16 @@ window.__ModuleLoader__.load({
                               }
                             });
                           }
+                        }
+                        if (
+                          childId &&
+                          childId !== sessionId &&
+                          options?.autoArchiveSource &&
+                          typeof workspaces?.archiveSession === 'function'
+                        ) {
+                          void Promise.resolve(workspaces.archiveSession(sessionId)).catch((error) => {
+                            console.warn('[dsh-turn-rollback] failed to auto-archive source session:', error);
+                          });
                         }
                         return childId;
                       }

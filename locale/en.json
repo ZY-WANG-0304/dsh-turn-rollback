@@ -2,5 +2,19 @@
   "meta": {
     "title": "Turn Rewind",
     "description": "Captures per-turn Shadow Git workspace snapshots and adds a Rewind menu to the assistant action bar to restore conversation, code, or both to the end of any turn."
+  },
+  "config": {
+    "enabled": {
+      "label": "Enable Turn Rewind",
+      "description": "Capture per-turn Shadow Git snapshots and show the Rewind menu in assistant actions."
+    },
+    "autoArchiveSourceOnRewind": {
+      "label": "Auto-archive source session on rewind",
+      "description": "Automatically archive the pre-fork source session after rewinding a conversation into a new forked session."
+    },
+    "storageDir": {
+      "label": "Shadow Git storage directory",
+      "description": "Optional custom directory for Shadow Git snapshot repositories (defaults to ~/.dsh/turn-rollback/shadow-repos)."
+    }
   }
 }
