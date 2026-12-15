@@ -56,6 +56,23 @@ test('DSH app-boot loads standalone dsh-turn-rollback bundle over @deepseek-ai/d
 
     const baseYml = join(profileDir, 'cordis.yml');
     writeFileSync(baseYml, '[]\n');
+    // DSH 0.3.0's launcher context carries command-line overlay *files* that every
+    // composition rereads (ProfileContext.overlayPaths) instead of parsed rows.
+    const overlayPath = join(tempRoot, 'overlays.yml');
+    writeFileSync(
+      overlayPath,
+      [
+        '- id: session-telemetry-otel',
+        '  disabled: true',
+        '- id: hmr',
+        '  disabled: true',
+        '- id: sandbox-policy',
+        '  config:',
+        '    mode: workspace-write',
+        `    workspaceRoot: '${workspaceDir}'`,
+        '',
+      ].join('\n'),
+    );
     const profile = {
       name: 'rollback-only',
       dir: profileDir,
@@ -64,13 +81,8 @@ test('DSH app-boot loads standalone dsh-turn-rollback bundle over @deepseek-ai/d
       cwd: workspaceDir,
       home,
       startedBundles: ['@deepseek-ai/dsh-base', 'dsh-turn-rollback'],
-      managedBundles: [],
       telemetryDisabledEnv: '1',
-      overlays: [
-        { id: 'session-telemetry-otel', disabled: true },
-        { id: 'hmr', disabled: true },
-        { id: 'sandbox-policy', config: { mode: 'workspace-write', workspaceRoot: workspaceDir } },
-      ],
+      overlayPaths: [overlayPath],
     };
 
     const loaded = loadProfileDirectory('rollback-bundle-test', profileDir, DSH_INSTALL_ANCHOR);
@@ -93,6 +105,14 @@ test('DSH app-boot loads standalone dsh-turn-rollback bundle over @deepseek-ai/d
     try {
       assert.ok(ctx.get('turnRollback'), 'turnRollback service should mount standalone');
       assert.ok(ctx.get('agentLoop'), 'built-in agentLoop should remain active');
+
+      // Prove the overlay actually reached the composed tree: a misspelled row
+      // id or a dropped config would otherwise leave this suite green while the
+      // test silently stopped exercising the patch it was written for.
+      const sandboxPolicy = ctx.get('sandboxPolicy');
+      assert.ok(sandboxPolicy, 'sandbox-policy row should be composed from @deepseek-ai/dsh-base');
+      assert.equal(sandboxPolicy.defaultMode, 'workspace-write');
+      assert.equal(sandboxPolicy.workspaceRoot, workspaceDir);
     } finally {
       await ctx.fiber.dispose();
     }

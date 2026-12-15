@@ -16,7 +16,15 @@ window.__ModuleLoader__.load({
     let Tooltip = null;
     let Menu = null;
     try {
-      const primitives = require('@deepseek-ai/dsh-client-ui-primitives');
+      // DSH 0.3.0 turns the three client packages into `immediately` dynamic
+      // plugins whose recommended specifier is `<package>/client`; the package
+      // root still answers the same exports for already-built plugins.
+      let primitives = null;
+      try {
+        primitives = require('@deepseek-ai/dsh-client-ui-primitives/client');
+      } catch {
+        primitives = require('@deepseek-ai/dsh-client-ui-primitives');
+      }
       if (primitives && typeof primitives.Tooltip === 'function') {
         Tooltip = primitives.Tooltip;
       }
@@ -24,6 +32,14 @@ window.__ModuleLoader__.load({
         Menu = primitives.Menu;
       }
     } catch {}
+    if (typeof console !== 'undefined' && (!Menu || !Tooltip)) {
+      // Without the primitives a menu cannot open, so the Rewind control degrades
+      // to the direct code restore only; say so once instead of rendering a
+      // control whose click does nothing.
+      console.warn(
+        '[dsh-turn-rollback] ui-primitives unavailable; Rewind falls back to direct code restore',
+      );
+    }
 
     const LIST_PATH = '/api/dsh-turn-rollback/checkpoints';
     const RESTORE_PATH = '/api/dsh-turn-rollback/restore';
@@ -42,6 +58,7 @@ window.__ModuleLoader__.load({
         'menu.autoArchiveSource': '回溯后自动归档原会话',
         'menu.confirmLabel': '再次点击确认：{action}',
         'menu.codeAlreadyAtTurn': '代码已处于第 {turn} 轮结束时的状态',
+        'menu.codeOtherWorkspace': '该轮在另一个工作区采集，仅支持会话回溯',
         'status.restored': '已还原代码',
         'error.failed': '恢复失败',
         'error.forkUnavailable': '当前环境不支持会话恢复',
@@ -56,6 +73,7 @@ window.__ModuleLoader__.load({
         'menu.autoArchiveSource': 'Auto-archive source session',
         'menu.confirmLabel': 'Click again to confirm: {action}',
         'menu.codeAlreadyAtTurn': 'Code is already at the end of turn #{turn}',
+        'menu.codeOtherWorkspace': 'Captured in another workspace; conversation restore only',
         'status.restored': 'Code restored',
         'error.failed': 'Restore failed',
         'error.forkUnavailable': 'Conversation restore is unavailable',
@@ -209,6 +227,9 @@ window.__ModuleLoader__.load({
     // stay synchronized when new turns complete or when any turn restores code.
     /** @type {Map<string, { checkpoints: any[], config: { autoArchiveSourceOnRewind: boolean }, loaded: boolean, listeners: Set<(snapshot: { checkpoints: any[], config: { autoArchiveSourceOnRewind: boolean } }) => void>, inFlight: Promise<any[]> | null, timers: Map<number, any> }>} */
     const sessionCheckpointStores = new Map();
+    // The host half reports why it is disabled (a DSH contract change, a missing
+    // record API). Warn once per page instead of rendering nothing at all.
+    let hostDiagnosticReported = false;
 
     function getSessionStore(sessionId) {
       let store = sessionCheckpointStores.get(sessionId);
@@ -226,6 +247,8 @@ window.__ModuleLoader__.load({
       return store;
     }
 
+    let transportFailureReported = false;
+
     function refreshSessionCheckpoints(sessionId, { force = false } = {}) {
       if (!sessionId) return Promise.resolve([]);
       const store = getSessionStore(sessionId);
@@ -234,8 +257,26 @@ window.__ModuleLoader__.load({
         .fetch(`${LIST_PATH}?sessionId=${encodeURIComponent(sessionId)}`, {
           credentials: 'same-origin',
         })
-        .then((res) => (res.ok ? res.json() : null))
+        .then((res) => {
+          if (!res.ok) {
+            if (!transportFailureReported) {
+              transportFailureReported = true;
+              console.warn(
+                `[dsh-turn-rollback] checkpoint request failed with HTTP ${res.status}; the host half may not be loaded`,
+              );
+            }
+            return null;
+          }
+          return res.json();
+        })
         .then((payload) => {
+          if (payload?.diagnostics?.available === false && !hostDiagnosticReported) {
+            hostDiagnosticReported = true;
+            console.warn(
+              '[dsh-turn-rollback] disabled on this DSH build:',
+              payload.diagnostics.reason || 'unknown reason',
+            );
+          }
           if (payload && Array.isArray(payload.checkpoints)) {
             store.checkpoints = payload.checkpoints;
             store.config = {
@@ -374,7 +415,12 @@ window.__ModuleLoader__.load({
         typeof checkpoint?.rewindAtSeq === 'number' &&
         canForkApi;
       const turnNumber = checkpoint?.turn;
-      const hasAnyAction = canRollbackCode || canRewindConversation;
+      // Keep the control mounted while an action runs, so DSH 0.3.0's
+      // `data-action-ongoing` row persistence has something to hold visible.
+      // Without the menu there is no way to offer conversation-only rewind, so
+      // that case renders nothing rather than a control whose click is a no-op.
+      const hasActionTarget = canRollbackCode || (Boolean(Menu) && canRewindConversation);
+      const hasAnyAction = Boolean(checkpoint) && (hasActionTarget || state.loading);
 
       if (!hasAnyAction && !state.statusKey && !state.error) return null;
 
@@ -486,13 +532,31 @@ window.__ModuleLoader__.load({
         });
       }
 
+      // Only claim the code already sits at this Turn's state; a Turn captured in
+      // another workspace reports neither a code action nor that reassurance, and
+      // says why instead of leaving the action mysteriously absent.
       if (canRewindConversation && !canRollbackCode && turnNumber) {
-        menuItems.push({ type: 'separator', id: 'turn-code-synced-sep' });
-        menuItems.push({
-          type: 'label',
-          id: 'turn-code-synced-note',
-          text: translate('menu.codeAlreadyAtTurn', { turn: turnNumber }),
-        });
+        const note =
+          checkpoint?.codeRestoreScope === 'other-workspace'
+            ? 'menu.codeOtherWorkspace'
+            : checkpoint?.isCurrentCode
+              ? 'menu.codeAlreadyAtTurn'
+              : null;
+        if (note === 'menu.codeOtherWorkspace') {
+          menuItems.push({ type: 'separator', id: 'turn-code-scope-sep' });
+          menuItems.push({
+            type: 'label',
+            id: 'turn-code-other-workspace-note',
+            text: translate(note),
+          });
+        } else if (note === 'menu.codeAlreadyAtTurn') {
+          menuItems.push({ type: 'separator', id: 'turn-code-synced-sep' });
+          menuItems.push({
+            type: 'label',
+            id: 'turn-code-synced-note',
+            text: translate(note, { turn: turnNumber }),
+          });
+        }
       }
 
       if (canRewindConversation) {
@@ -518,6 +582,9 @@ window.__ModuleLoader__.load({
               'aria-haspopup': Menu ? 'menu' : undefined,
               'aria-expanded': Menu ? open : undefined,
               'data-dsh-turn-rollback-turn': String(turnNumber),
+              // DSH 0.3.0: a control carrying `data-action-ongoing` keeps its
+              // otherwise hover-only action row visible while the action runs.
+              'data-action-ongoing': state.loading ? '' : undefined,
               title: Tooltip ? undefined : label,
               disabled: state.loading,
               onClick: () => {
@@ -563,7 +630,17 @@ window.__ModuleLoader__.load({
         null,
         actionControl,
         statusText
-          ? h('span', { className: 'dsh-turn-rollback-status', 'data-dsh-turn-rollback-status': 'restored' }, statusText)
+          ? h(
+              'span',
+              {
+                className: 'dsh-turn-rollback-status',
+                'data-dsh-turn-rollback-status': 'restored',
+                // The row is hover-only on DSH 0.3.0; without this the result
+                // fades the moment the button unmounts.
+                'data-action-ongoing': '',
+              },
+              statusText,
+            )
           : null,
         state.error ? h('span', { className: 'dsh-turn-rollback-error', title: state.error }, state.error) : null,
       );

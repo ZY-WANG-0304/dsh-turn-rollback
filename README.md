@@ -20,7 +20,7 @@ Install `dsh-turn-rollback` in your DSH profile and register it under `dsh.profi
 ```json
 {
   "dependencies": {
-    "dsh-turn-rollback": "^0.2.0"
+    "dsh-turn-rollback": "^0.3.0"
   },
   "dsh": {
     "profile": {
@@ -32,6 +32,19 @@ Install `dsh-turn-rollback` in your DSH profile and register it under `dsh.profi
   }
 }
 ```
+
+## Compatibility
+
+| Plugin | DeepSeek Harness |
+| --- | --- |
+| `0.3.x` | `0.3.0-rc.1` – `0.3.x` (`engines.dsh: >=0.3.0-rc.1 <0.4.0-0`) |
+| `0.2.0` | `0.2.2-rc.3` – `0.2.x` |
+
+The ranges below are what each release *declares* (`engines.dsh`), not a claim of end-to-end coverage of every build in it.
+
+DSH changes APIs inside a minor release line, so the plugin gates on the line instead of mirroring DSH's version numbers. A newer line (for example `0.4.0`) is refused until it is revalidated and a plugin release widens the range; a refusal is a version gate, not a crash — the plugin is not activated and DSH keeps running.
+
+`0.2.0` keeps working on DSH 0.2.x and stays on npm. It passes the version gate on DSH 0.3.x and then fails while loading (the plugin-record API moved), so use `0.3.x` on DSH `0.3.x`.
 
 ## Usage
 
@@ -60,6 +73,15 @@ Customize plugin options in your profile's `cordis.patch.yml`:
 
 - Edits inside nested Git repositories or submodules are skipped rather than tracked in the outer workspace snapshot.
 - If a turn modifies `.gitignore` to newly ignore a file that already exists on disk, restoring across that `.gitignore` transition fails safely instead of overwriting the newly ignored file.
+- Code restore follows the Session's **current** workspace. A Turn captured in a directory the Session has since left (for example after `enter_worktree`) keeps conversation rewind and loses the code action, both in the menu (`codeRestoreScope: "other-workspace"`) and in the restore route, which refuses instead of rewriting the old checkout.
+- `engines.dsh` is bounded per DSH release line (`>=0.3.0-rc.1 <0.4.0-0`), because DSH changes APIs inside a minor. A newer DSH line is refused at install time until the plugin is revalidated; `npm run compat:check` is that revalidation.
+
+## Known boundaries
+
+- **Code restore is workspace-scoped** (see above): a Turn captured in another workspace is conversation-only, and `POST /restore` refuses it instead of rewriting the checkout the Session has left.
+- **The DSH line gate is coarse.** A newer release line is refused even when no API actually broke; revalidating and widening `engines.dsh` is a one-line release, not a code change.
+- **Degraded modes are visible, not silent.** If the plugin-record API moves or is missing, the host half stays mounted with `diagnostics.available: false` and a reason on `GET /checkpoints`; the browser half warns once and never leaves a control that cannot act.
+- **Test split.** `npm test` runs the pure logic (Shadow Git engine + read model) with no DSH runtime; `npm run test:integration` boots the bundle and drives the service against an installed DSH runtime through `DSH_MODULES_DIR`.
 
 ## HTTP API
 
@@ -67,8 +89,8 @@ Exposed on DSH's authenticated `ctx.connection.fetch` router:
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/api/dsh-turn-rollback/checkpoints?sessionId=<id>` | Returns per-turn rewind metadata (`turn`, `messageId`, `isLatestTurn`, `isCurrentCode`, `canRollback`, `rewindAtSeq`, `canRewindConversation`, `nextUserPrompt`). |
-| `POST` | `/api/dsh-turn-rollback/restore` | Restores workspace files to `turn[N].after` with JSON body `{ "sessionId": "<id>", "turn": 1 }`. |
+| `GET` | `/api/dsh-turn-rollback/checkpoints?sessionId=<id>` | Returns per-turn rewind metadata (`turn`, `messageId`, `isLatestTurn`, `isCurrentCode`, `canRollback`, `codeRestoreScope`, `rewindAtSeq`, `canRewindConversation`, `nextUserPrompt`), the plugin `config`, and `diagnostics` (`available`, `reason`, `recordModule`, `checkpointsWritten`, `warnings`) so a degraded or disabled plugin explains itself. |
+| `POST` | `/api/dsh-turn-rollback/restore` | Restores workspace files to `turn[N].after` with JSON body `{ "sessionId": "<id>", "turn": 1 }`. Responds `409` for a Turn captured in another workspace, and reports `baselineRecorded: false` (with `warning`) when the files were restored but the new baseline could not be logged. |
 
 ## Development & Testing
 
@@ -76,7 +98,12 @@ Exposed on DSH's authenticated `ctx.connection.fetch` router:
 # Pure Node unit tests for the Shadow Git checkpoint engine
 node --test tests/checkpoint.test.mjs
 
-# DSH Cordis service & bundle boot tests (against installed DSH runtime)
+# DSH Cordis service, bundle boot and Session-data integration tests.
+# DSH_MODULES_DIR must point at a DSH 0.3.0 runtime's node_modules
+# (defaults to the macOS app bundle below).
+DSH_MODULES_DIR=/path/to/dsh/node_modules npm run test:integration
+
+# Against the installed DeepSeek Harness.app instead:
 ELECTRON_RUN_AS_NODE=1 "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness" \
   --import ./tests/register-dsh-loader.mjs \
   --test tests/dsh-service.test.mjs tests/bundle-boot.test.mjs
