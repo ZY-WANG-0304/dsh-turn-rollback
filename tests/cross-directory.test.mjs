@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readSessionCheckpoints } from '../src/index.mjs';
+// The read model has no Cordis/DSH dependency, so this suite runs under the
+// plain `npm test` (no DSH runtime required).
+import { readSessionCheckpoints } from '../src/reader.mjs';
 
 /**
  * DSH 0.2.2-rc.4 made `sandboxPolicy.resolve({ session }).workspaceRoot` follow

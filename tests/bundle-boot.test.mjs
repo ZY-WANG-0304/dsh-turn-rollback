@@ -105,6 +105,14 @@ test('DSH app-boot loads standalone dsh-turn-rollback bundle over @deepseek-ai/d
     try {
       assert.ok(ctx.get('turnRollback'), 'turnRollback service should mount standalone');
       assert.ok(ctx.get('agentLoop'), 'built-in agentLoop should remain active');
+
+      // Prove the overlay actually reached the composed tree: a misspelled row
+      // id or a dropped config would otherwise leave this suite green while the
+      // test silently stopped exercising the patch it was written for.
+      const sandboxPolicy = ctx.get('sandboxPolicy');
+      assert.ok(sandboxPolicy, 'sandbox-policy row should be composed from @deepseek-ai/dsh-base');
+      assert.equal(sandboxPolicy.defaultMode, 'workspace-write');
+      assert.equal(sandboxPolicy.workspaceRoot, workspaceDir);
     } finally {
       await ctx.fiber.dispose();
     }

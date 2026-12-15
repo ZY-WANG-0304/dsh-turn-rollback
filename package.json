@@ -63,8 +63,8 @@
     "access": "public"
   },
   "scripts": {
-    "test": "node --test tests/checkpoint.test.mjs",
-    "test:integration": "node --test --import ./tests/register-dsh-loader.mjs tests/bundle-boot.test.mjs tests/dsh-service.test.mjs tests/cross-directory.test.mjs",
+    "test": "node --test tests/checkpoint.test.mjs tests/cross-directory.test.mjs",
+    "test:integration": "node --test --import ./tests/register-dsh-loader.mjs tests/bundle-boot.test.mjs tests/dsh-service.test.mjs",
     "compat:check": "node scripts/compat-check.mjs"
   },
   "peerDependencies": {

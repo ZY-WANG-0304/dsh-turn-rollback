@@ -63,6 +63,13 @@ Customize plugin options in your profile's `cordis.patch.yml`:
 - Code restore follows the Session's **current** workspace. A Turn captured in a directory the Session has since left (for example after `enter_worktree`) keeps conversation rewind and loses the code action, both in the menu (`codeRestoreScope: "other-workspace"`) and in the restore route, which refuses instead of rewriting the old checkout.
 - `engines.dsh` is bounded per DSH release line (`>=0.3.0-rc.1 <0.4.0-0`), because DSH changes APIs inside a minor. A newer DSH line is refused at install time until the plugin is revalidated; `npm run compat:check` is that revalidation.
 
+## Known boundaries
+
+- **Code restore is workspace-scoped** (see above): a Turn captured in another workspace is conversation-only, and `POST /restore` refuses it instead of rewriting the checkout the Session has left.
+- **The DSH line gate is coarse.** A newer release line is refused even when no API actually broke; revalidating and widening `engines.dsh` is a one-line release, not a code change.
+- **Degraded modes are visible, not silent.** If the plugin-record API moves or is missing, the host half stays mounted with `diagnostics.available: false` and a reason on `GET /checkpoints`; the browser half warns once and never leaves a control that cannot act.
+- **Test split.** `npm test` runs the pure logic (Shadow Git engine + read model) with no DSH runtime; `npm run test:integration` boots the bundle and drives the service against an installed DSH runtime through `DSH_MODULES_DIR`.
+
 ## HTTP API
 
 Exposed on DSH's authenticated `ctx.connection.fetch` router:
