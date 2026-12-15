@@ -20,7 +20,7 @@ Install `dsh-turn-rollback` in your DSH profile and register it under `dsh.profi
 ```json
 {
   "dependencies": {
-    "dsh-turn-rollback": "^0.2.0"
+    "dsh-turn-rollback": "^0.3.0"
   },
   "dsh": {
     "profile": {
@@ -32,6 +32,19 @@ Install `dsh-turn-rollback` in your DSH profile and register it under `dsh.profi
   }
 }
 ```
+
+## Compatibility
+
+| Plugin | DeepSeek Harness |
+| --- | --- |
+| `0.3.x` | `0.3.0-rc.1` – `0.3.x` (`engines.dsh: >=0.3.0-rc.1 <0.4.0-0`) |
+| `0.2.0` | `0.2.2-rc.3` – `0.2.x` |
+
+The ranges below are what each release *declares* (`engines.dsh`), not a claim of end-to-end coverage of every build in it.
+
+DSH changes APIs inside a minor release line, so the plugin gates on the line instead of mirroring DSH's version numbers. A newer line (for example `0.4.0`) is refused until it is revalidated and a plugin release widens the range; a refusal is a version gate, not a crash — the plugin is not activated and DSH keeps running.
+
+`0.2.0` keeps working on DSH 0.2.x and stays on npm. It passes the version gate on DSH 0.3.x and then fails while loading (the plugin-record API moved), so use `0.3.x` on DSH `0.3.x`.
 
 ## Usage
 
