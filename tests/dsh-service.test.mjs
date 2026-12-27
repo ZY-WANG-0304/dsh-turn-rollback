@@ -510,10 +510,25 @@ async function verifyForks(persistence) {
       const grandchild = await createForkViaAgentCreated(
         childOfficialForkId, childOfficialList[0].rewindAtSeq, SessionId('fork-grandchild'),
       );
-      const endSeedMarkers = grandchild.agent.session.snapshotEvents().filter(
+      const grandchildSession = grandchild.agent.session;
+      const events = grandchildSession.snapshotEvents();
+      const endSeedMarkers = events.filter(
         (ev) => ev.type === 'session/end-seed' && ev.data?.inherited === true,
       );
       assert.equal(endSeedMarkers.length, 1);
+      const inherited = events.filter((ev) => ev.seq < endSeedMarkers[0].seq);
+      assert.equal(inherited.at(-1)?.type, 'turn/end', 'the seed must include the completed first turn');
+      assert.deepEqual(inherited, childOfficialFork.snapshotEvents().filter((ev) => ev.seq <= turn1End.seq));
+      assert.ok(parentEntries[0].before?.tree);
+      assert.equal(readSessionCheckpoints(grandchildSession)[0].before?.tree, parentEntries[0].before.tree);
+
+      // The cut excludes the after snapshot. The grandchild re-anchors it to the live v1-alt.
+      grandchildSession.append('turn/start', { turn: 2 });
+      writeFileSync(join(workspaceDir, 'counter.txt'), 'grandchild-edit\n');
+      grandchildSession.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+      await ctx.turnRollback.waitForSession(grandchildSession.id);
+      await ctx.turnRollback.rollbackTurn(grandchildSession.id, 1);
+      assert.equal(readFileSync(join(workspaceDir, 'counter.txt'), 'utf8'), 'v1-alt\n');
       await grandchild.dispose();
 
       await ctx.turnRollback.rollbackTurn(childOfficialForkId, 1);
