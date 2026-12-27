@@ -11,8 +11,9 @@ import LlmRuntime, { createAssistantMessage, createUserMessage } from '@deepseek
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy';
 import SessionStore from '@deepseek-ai/dsh-session-store';
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted';
-import { SessionId, SessionLogOffset, buildForkSeed } from '@deepseek-ai/dsh-session';
+import { SessionId } from '@deepseek-ai/dsh-session';
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
+import * as SqlitePersistence from '@deepseek-ai/dsh-session-persistence-sqlite';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPromptRegistry from '@deepseek-ai/dsh-system-prompt';
 import ToolRegistry from '@deepseek-ai/dsh-tools';
@@ -351,7 +352,10 @@ test('TurnRollbackService synchronizes pre-turn capture via agent/pre-step water
   }
 });
 
-test('TurnRollbackService handles fresh forks, resumed forks (drift guard intact), and re-fork seed cutoffs via agent/created', async () => {
+test('JSONL: fork, resume with drift protection, and re-fork', () => verifyForks(JsonlPersistence));
+test('SQLite: fork, resume with drift protection, and re-fork', () => verifyForks(SqlitePersistence));
+
+async function verifyForks(persistence) {
   const root = mkdtempSync(join(tmpdir(), 'dsh-turn-rollback-fork-'));
   const workspaceDir = join(root, 'workspace');
   const storageDir = join(root, 'shadow-storage');
@@ -363,7 +367,7 @@ test('TurnRollbackService handles fresh forks, resumed forks (drift guard intact
 
     const ctx = new Context();
     await ctx.plugin(SessionStore).await();
-    await ctx.plugin(JsonlPersistence, { root: sessionsDir }).await();
+    await ctx.plugin(persistence, { root: sessionsDir }).await();
     await ctx.plugin(PersistedSessionDataService).await();
     await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(LlmRuntime).await();
@@ -378,15 +382,11 @@ test('TurnRollbackService handles fresh forks, resumed forks (drift guard intact
     try {
       const createForkViaAgentCreated = async (sourceId, boundarySeq, childId) => {
         const source = ctx.sessions.get(sourceId);
-        const seed = buildForkSeed(source.snapshotEvents(), boundarySeq);
-        const handle = await ctx.agents.create({
-          sessionId: childId,
-          seed,
-          inheritedEventCount: SessionLogOffset(boundarySeq + 1),
-          meta: { cwd: workspaceDir, isSeeded: true },
+        const child = await source.readonlyView().fork(childId, { at: boundarySeq });
+        return ctx.agents.createFromData(child, {
+          mode: 'create', // Required by 0.3. In 0.4 createFromData always starts a new session.
           agentOptions: { provider: 'mock', model: 'mock-1' },
         });
-        return handle;
       };
 
       const parentId = SessionId('fork-parent-1');
@@ -507,11 +507,29 @@ test('TurnRollbackService handles fresh forks, resumed forks (drift guard intact
         'rewindAtSeq must not cross session/end-seed when re-forking an official fork',
       );
       assert.ok(childOfficialList[0].rewindAtSeq < officialEndSeed.seq);
-      const grandchildSeed = buildForkSeed(childOfficialFork.snapshotEvents(), childOfficialList[0].rewindAtSeq);
-      const endSeedMarkers = grandchildSeed.filter(
+      const grandchild = await createForkViaAgentCreated(
+        childOfficialForkId, childOfficialList[0].rewindAtSeq, SessionId('fork-grandchild'),
+      );
+      const grandchildSession = grandchild.agent.session;
+      const events = grandchildSession.snapshotEvents();
+      const endSeedMarkers = events.filter(
         (ev) => ev.type === 'session/end-seed' && ev.data?.inherited === true,
       );
       assert.equal(endSeedMarkers.length, 1);
+      const inherited = events.filter((ev) => ev.seq < endSeedMarkers[0].seq);
+      assert.equal(inherited.at(-1)?.type, 'turn/end', 'the seed must include the completed first turn');
+      assert.deepEqual(inherited, childOfficialFork.snapshotEvents().filter((ev) => ev.seq <= turn1End.seq));
+      assert.ok(parentEntries[0].before?.tree);
+      assert.equal(readSessionCheckpoints(grandchildSession)[0].before?.tree, parentEntries[0].before.tree);
+
+      // The cut excludes the after snapshot. The grandchild re-anchors it to the live v1-alt.
+      grandchildSession.append('turn/start', { turn: 2 });
+      writeFileSync(join(workspaceDir, 'counter.txt'), 'grandchild-edit\n');
+      grandchildSession.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+      await ctx.turnRollback.waitForSession(grandchildSession.id);
+      await ctx.turnRollback.rollbackTurn(grandchildSession.id, 1);
+      assert.equal(readFileSync(join(workspaceDir, 'counter.txt'), 'utf8'), 'v1-alt\n');
+      await grandchild.dispose();
 
       await ctx.turnRollback.rollbackTurn(childOfficialForkId, 1);
       assert.equal(readFileSync(join(workspaceDir, 'counter.txt'), 'utf8'), 'v1\n');
@@ -522,7 +540,7 @@ test('TurnRollbackService handles fresh forks, resumed forks (drift guard intact
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-});
+}
 
 test('TurnRollbackService exposes autoArchiveSourceOnRewind config via checkpoints endpoint', async () => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-turn-rollback-cfg-'));
