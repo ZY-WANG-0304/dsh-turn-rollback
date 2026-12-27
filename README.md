@@ -20,7 +20,7 @@ Install `dsh-turn-rollback` in your DSH profile and register it under `dsh.profi
 ```json
 {
   "dependencies": {
-    "dsh-turn-rollback": "^0.3.0"
+    "dsh-turn-rollback": "^0.3.1"
   },
   "dsh": {
     "profile": {
@@ -37,12 +37,11 @@ Install `dsh-turn-rollback` in your DSH profile and register it under `dsh.profi
 
 | Plugin | DeepSeek Harness |
 | --- | --- |
-| `0.3.x` | `0.3.0-rc.1` – `0.3.x` (`engines.dsh: >=0.3.0-rc.1 <0.4.0-0`) |
+| `0.3.1` | `0.3.0-rc.1` through `0.3.x`, or `0.4.0-rc.1` through `0.4.x` |
+| `0.3.0` | `0.3.0-rc.1` – `0.3.x` (`engines.dsh: >=0.3.0-rc.1 <0.4.0-0`) |
 | `0.2.0` | `0.2.2-rc.3` – `0.2.x` |
 
-The ranges below are what each release *declares* (`engines.dsh`), not a claim of end-to-end coverage of every build in it.
-
-DSH changes APIs inside a minor release line, so the plugin gates on the line instead of mirroring DSH's version numbers. A newer line (for example `0.4.0`) is refused until it is revalidated and a plugin release widens the range; a refusal is a version gate, not a crash — the plugin is not activated and DSH keeps running.
+The table shows the declared version ranges. The 0.4 range starts at rc.1 and excludes the earlier alpha builds. DSH handles conversation forks and stores checkpoint records in the session log. Shadow Git stores file snapshots separately.
 
 `0.2.0` keeps working on DSH 0.2.x and stays on npm. It passes the version gate on DSH 0.3.x and then fails while loading (the plugin-record API moved), so use `0.3.x` on DSH `0.3.x`.
 
@@ -74,7 +73,7 @@ Customize plugin options in your profile's `cordis.patch.yml`:
 - Edits inside nested Git repositories or submodules are skipped rather than tracked in the outer workspace snapshot.
 - If a turn modifies `.gitignore` to newly ignore a file that already exists on disk, restoring across that `.gitignore` transition fails safely instead of overwriting the newly ignored file.
 - Code restore follows the Session's **current** workspace. A Turn captured in a directory the Session has since left (for example after `enter_worktree`) keeps conversation rewind and loses the code action, both in the menu (`codeRestoreScope: "other-workspace"`) and in the restore route, which refuses instead of rewriting the old checkout.
-- `engines.dsh` is bounded per DSH release line (`>=0.3.0-rc.1 <0.4.0-0`), because DSH changes APIs inside a minor. A newer DSH line is refused at install time until the plugin is revalidated; `npm run compat:check` is that revalidation.
+- `engines.dsh` is bounded per DSH release line. A newer DSH line is refused at install time until the plugin is revalidated; `npm run compat:check` is that revalidation.
 
 ## Known boundaries
 
@@ -96,10 +95,11 @@ Exposed on DSH's authenticated `ctx.connection.fetch` router:
 
 ```bash
 # Pure Node unit tests for the Shadow Git checkpoint engine
-node --test tests/checkpoint.test.mjs
+npm test
 
 # DSH Cordis service, bundle boot and Session-data integration tests.
-# DSH_MODULES_DIR must point at a DSH 0.3.0 runtime's node_modules
+# Fork, resume and re-fork run against both JSONL and SQLite.
+# DSH_MODULES_DIR must point at a DSH 0.3 or 0.4 runtime's node_modules
 # (defaults to the macOS app bundle below).
 DSH_MODULES_DIR=/path/to/dsh/node_modules npm run test:integration
 
